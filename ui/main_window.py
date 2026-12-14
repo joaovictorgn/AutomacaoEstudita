@@ -20,7 +20,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QDate, QSiz
 from PyQt6.QtGui import (QDesktopServices, QFont, QImageReader, QPixmap, QTextCursor, QShortcut,
                          QKeySequence)
 
-from config import (WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTERVALO_MAX, INTERVALO_MEDIO,
+from config import (INSTALADO, WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTERVALO_MAX, INTERVALO_MEDIO,
                     VERSAO)
 from controllers.message_controller import MessageController
 from telegram import conexao, mensagens
@@ -865,10 +865,12 @@ class MainWindow(QWidget):
         caixa.setInformativeText(
             (f"Novidades:\n{novidades}\n\n" if novidades else "")
             + "Como atualizar:\n"
-              "1. Baixe o .zip e feche o app.\n"
-              "2. Descompacte e substitua os arquivos da pasta do programa.\n"
-              "3. Abra o app de novo.\n\n"
-              "Seu login, seus modelos e o histórico continuam salvos."
+            + ("1. Baixe o instalador e feche o app.\n"
+               "2. Abra o arquivo baixado e siga as instruções.\n\n" if INSTALADO else
+               "1. Baixe o .zip e feche o app.\n"
+               "2. Descompacte e substitua os arquivos da pasta do programa.\n"
+               "3. Abra o app de novo.\n\n")
+            + "Seu login, seus modelos e o histórico continuam salvos."
         )
         botao_baixar = caixa.addButton("Baixar", QMessageBox.ButtonRole.AcceptRole)
         caixa.addButton("Agora não", QMessageBox.ButtonRole.RejectRole)
@@ -997,12 +999,11 @@ class MainWindow(QWidget):
 
     def _concluir_logout(self, encerrada):
         """Apaga os dados de acesso e volta para a tela de login"""
-        from config import SESSION_FILE, SESSION_FILE_ANTIGA, LOGIN_FILE
+        from config import arquivos_de_acesso
 
         self.setEnabled(True)
         nao_removidos = []
-        for caminho in (SESSION_FILE + ".session", SESSION_FILE + ".session-journal",
-                        SESSION_FILE_ANTIGA + ".session", LOGIN_FILE):
+        for caminho in arquivos_de_acesso():
             try:
                 os.remove(caminho)
             except FileNotFoundError:

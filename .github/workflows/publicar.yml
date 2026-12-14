@@ -1,4 +1,4 @@
-# Ao receber uma tag de versão (ex.: v3.2), monta o .zip e publica em Releases.
+# Ao receber uma tag de versão (ex.: v3.4), monta o instalador e o .zip e publica em Releases.
 name: Publicar versão
 
 on:
@@ -10,17 +10,34 @@ permissions:
 
 jobs:
   publicar:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: Conferir se a tag é igual à VERSAO do config.py
         run: |
-          versao=$(sed -n 's/^VERSAO = "\(.*\)"$/\1/p' config.py)
+          versao=$(tr -d '\r' < config.py | sed -n 's/^VERSAO = "\(.*\)"$/\1/p')
           test "v$versao" = "$GITHUB_REF_NAME" || { echo "config.py tem $versao e a tag é $GITHUB_REF_NAME"; exit 1; }
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Instalar os componentes
+        run: pip install -r requirements.txt -r instalador/requirements.txt
+      - name: Instalar o Inno Setup
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/inno.exe" https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
+          echo "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732 *$RUNNER_TEMP/inno.exe" | sha256sum -c
+          MSYS_NO_PATHCONV=1 "$RUNNER_TEMP/inno.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER
+      - name: Montar o programa e o instalador
+        env:
+          PYTHONUTF8: "1"
+        run: python instalador/montar.py
       - name: Montar o .zip e publicar
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           zip="Automacao_Estudita_$GITHUB_REF_NAME.zip"
           git archive --format=zip --prefix=AutomacaoEstudita/ -o "$zip" HEAD
-          gh release create "$GITHUB_REF_NAME" "$zip" --verify-tag --title "Versão ${GITHUB_REF_NAME#v}" --notes-file NOVIDADES.md
+          gh release create "$GITHUB_REF_NAME" "dist/Instalar_Automacao_Estudita_$GITHUB_REF_NAME.exe" "$zip" --verify-tag --title "Versão ${GITHUB_REF_NAME#v}" --notes-file NOVIDADES.md

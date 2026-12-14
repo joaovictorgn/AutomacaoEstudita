@@ -1,6 +1,4 @@
-- Um indicador ao lado do botão Sair mostra se o app está conectado.
-- Se a internet cair durante um disparo, o envio espera e continua sozinho quando ela voltar.
-- O app reconecta sozinho, sem precisar ser reaberto.
-- Os erros aparecem na tela, com o motivo em português, em vez de o app travar ou fechar sem explicação.
-- Sem internet, a tela de entrada avisa e continua tentando, em vez de pedir o login de novo.
-- O telefone aparece formatado: +55 (00) 00000-0000.
+- Agora o app tem um instalador, e não é mais preciso ter o Python.
+- Para passar a usá-lo, baixe o arquivo Instalar_Automacao_Estudita em github.com/joaovictorgn/AutomacaoEstudita/releases/latest, feche o app e abra o arquivo.
+- Seu login, seus modelos e o histórico são trazidos na primeira abertura.
+- Depois de instalar, abra o app pelo atalho novo e apague o antigo.

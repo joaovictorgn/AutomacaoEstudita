@@ -9,9 +9,13 @@ from ctypes import wintypes
 
 from PyQt6.QtGui import QIcon
 
+from config import INSTALADO
+
 PASTA_RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON_PATH = os.path.join(PASTA_RAIZ, "ui", "icons", "logo_app.ico")
-ATALHO_PATH = os.path.join(PASTA_RAIZ, "AutomacaoEstudita.vbs")
+# Comando que abre o app de novo (usado pelo Windows quando ele é fixado na barra de tarefas)
+COMANDO_ABRIR = (f'"{sys.executable}"' if INSTALADO
+                 else f'wscript.exe "{os.path.join(PASTA_RAIZ, "AutomacaoEstudita.vbs")}"')
 
 ID_APP = "estudita.automacao.telegram.1"
 NOME_APP = "Automação Estudita"
@@ -65,7 +69,7 @@ def identificar_janela(janela):
     if sys.platform != "win32":
         return
     propriedades = [
-        (2, f'wscript.exe "{ATALHO_PATH}"'),  # o que abrir se o app for fixado na barra
+        (2, COMANDO_ABRIR),  # o que abrir se o app for fixado na barra
         (4, NOME_APP),
         (3, f"{ICON_PATH},0"),
         (5, ID_APP),

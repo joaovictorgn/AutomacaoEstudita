@@ -7,7 +7,7 @@ import re
 import threading
 import urllib.request
 
-from config import REPOSITORIO, VERSAO
+from config import INSTALADO, REPOSITORIO, VERSAO
 
 URL_API = f"https://api.github.com/repos/{REPOSITORIO}/releases/latest"
 URL_REPOSITORIO = f"https://github.com/{REPOSITORIO}/"
@@ -38,9 +38,11 @@ def buscar_atualizacao(versao_atual=VERSAO):
     if not nova or not atual or nova <= atual:
         return None
 
-    # Prefere o .zip do programa; sem ele, a página da versão. Só aceita endereços do repositório
+    # Quem instalou recebe o instalador; quem usa pelo Python, o .zip. Sem eles, a página da versão.
+    # Só aceita endereços do repositório
+    extensao = ".exe" if INSTALADO else ".zip"
     links = [a.get("browser_download_url") for a in dados.get("assets") or []
-             if str(a.get("name", "")).lower().endswith(".zip")]
+             if str(a.get("name", "")).lower().endswith(extensao)]
     links.append(dados.get("html_url"))
     url = next((u for u in links if str(u or "").startswith(URL_REPOSITORIO)), None)
     if not url:

@@ -20,13 +20,16 @@ try:
     from PyQt6.QtWidgets import QApplication, QMessageBox
     from PyQt6.QtCore import QLockFile, QTimer
 
-    from config import DATA_DIR
+    from config import DATA_DIR, INSTALADO
     from ui.login_window import LoginWindow
     from ui.main_window import MainWindow
-    from ui.styles import STYLE_MAIN
+    from ui.styles import STYLE_MAIN, carregar_fontes
     from utils import erros
     from utils.icone import ID_APP, icone_app
 except ImportError as e:
+    if getattr(sys, "frozen", False):
+        avisar_e_sair(f"Não foi possível abrir o app: falta um componente ({e.name or e}).\n\n"
+                      "Instale o app de novo. Seu login, seus modelos e o histórico continuam salvos.")
     avisar_e_sair(f"Não foi possível abrir o app: falta um componente ({e.name or e}).\n\n"
                   "Na pasta do programa, abra o cmd e execute:\npip install -r requirements.txt")
 except OSError as e:
@@ -38,15 +41,31 @@ def fix_taskbar_icon():
     if sys.platform == 'win32':
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ID_APP)
 
-def resource_path(relative_path):
-    """ Retorna o caminho absoluto para o recurso, funciona em dev e no PyInstaller """
-    try:
-        # Caminho da pasta temporária do PyInstaller
-        base_path = sys._MEIPASS
-    except Exception:
-        base_path = os.path.abspath(".")
+def avisar_instalador():
+    """O instalador procura este nome (AppMutex, em instalador/instalador.iss) para pedir que o app
+    seja fechado antes de atualizar ou remover. O Windows o libera quando o app fecha."""
+    if sys.platform == 'win32':
+        return ctypes.windll.kernel32.CreateMutexW(None, False, "AutomacaoEstudita.Aberto")
 
-    return os.path.join(base_path, relative_path)
+
+def testar():
+    """AutomacaoEstudita.exe --testar: confere se o programa montado está completo, sem abrir janela"""
+    import openpyxl, ssl, telethon  # noqa: F401, E401  (carregados só quando usados)
+    from PyQt6.QtGui import QImageReader, QPixmap
+    from utils import historico  # noqa: F401
+
+    app = QApplication(sys.argv)
+    formatos = {bytes(f).decode() for f in QImageReader.supportedImageFormats()}
+    problemas = [f"formato {f}" for f in ("svg", "png", "jpeg", "webp", "ico") if f not in formatos]
+    problemas += [a for a in ("ui/icons/check.svg", "ui/icons/arrow_down.svg", "ui/icons/arrow_up.svg",
+                              "ui/icons/logo_app.ico") if QPixmap(a).isNull()]
+    if not carregar_fontes():
+        problemas.append("fontes")
+    del app
+    if problemas:
+        print("Falta:", ", ".join(problemas))
+        sys.exit(1)
+    sys.exit(0)
 
 class AppController:
     """Gerenciador central da aplicação para manter referências das janelas"""
@@ -97,8 +116,14 @@ class AppController:
 
 def main():
     """Função principal"""
+    os.chdir(BASE_DIR)  # os estilos usam caminhos como ui/icons/check.svg
+    if "--testar" in sys.argv:
+        testar()
+    if INSTALADO:
+        avisar_instalador()
     fix_taskbar_icon()
     app = QApplication(sys.argv)
+    carregar_fontes()
     app.setStyleSheet(STYLE_MAIN)
     app.setWindowIcon(icone_app())
     erros.instalar()

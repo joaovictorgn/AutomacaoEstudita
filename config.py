@@ -2,13 +2,17 @@
 Configurações gerais do projeto
 """
 
+import glob
 import os
 import shutil
 import sys
 
-# Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.3 = tag v3.3)
-VERSAO = "3.3"
+# Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.4 = tag v3.4)
+VERSAO = "3.4"
 REPOSITORIO = "joaovictorgn/AutomacaoEstudita"  # onde o app procura atualizações
+
+# True no app instalado (AutomacaoEstudita.exe); False quando roda pelo Python
+INSTALADO = bool(getattr(sys, "frozen", False))
 
 # Arquivos do usuário (login, sessão, preferências, modelos, último disparo)
 # ficam em %APPDATA%\AutomacaoEstudita (no Windows), fora da pasta do programa.
@@ -54,12 +58,79 @@ def _migrar_dados_antigos():
             f.write("ok")
 
 
-_migrar_dados_antigos()
+
+# O Python da Microsoft Store desvia o %APPDATA% para uma pasta só dele. O app instalado não passa
+# por esse desvio: sem trazer os dados de lá, o login, os modelos e o histórico pareceriam perdidos.
+_SESSAO = ("session.session-journal", "login.txt", "session.session")  # a sessão por último
+_MARCA_PYTHON_STORE = os.path.join(DATA_DIR, ".migrado_python_store")
+
+
+def _pastas_python_store():
+    """Pastas de dados deixadas pelo app no Python da Store, da usada por último para a mais antiga"""
+    base = os.environ.get("LOCALAPPDATA")
+    if not base:
+        return []
+    pastas = glob.glob(os.path.join(glob.escape(base), "Packages", "PythonSoftwareFoundation.Python.*",
+                                    "LocalCache", "Roaming", NOME_PASTA_DADOS))
+
+    def ultimo_uso(pasta):
+        datas = [os.path.getmtime(c) for c in glob.glob(os.path.join(glob.escape(pasta), "*")) if os.path.isfile(c)]
+        return max(datas, default=0)
+
+    return sorted(pastas, key=ultimo_uso, reverse=True)
+
+
+def _copiar(origem, destino):
+    """Copia sem deixar arquivo pela metade no destino se algo falhar no meio"""
+    os.makedirs(os.path.dirname(destino), exist_ok=True)
+    parcial = destino + ".parcial"
+    shutil.copy2(origem, parcial)
+    os.replace(parcial, destino)
+
+
+def _migrar_python_store():
+    """Na primeira abertura do app instalado, copia os dados do Python da Store, sem sobrescrever
+    nada. Os originais ficam onde estão. Se algo falhar, tenta de novo na próxima abertura."""
+    if not INSTALADO or os.path.exists(_MARCA_PYTHON_STORE):
+        return
+    try:
+        for pasta in _pastas_python_store()[:1]:
+            for atual, _, nomes in os.walk(pasta):
+                for nome in nomes:
+                    origem = os.path.join(atual, nome)
+                    relativo = os.path.relpath(origem, pasta)
+                    destino = os.path.join(DATA_DIR, relativo)
+                    if relativo not in _SESSAO and relativo not in (".migrado", "app.lock") \
+                            and not os.path.exists(destino):
+                        _copiar(origem, destino)
+            # Os arquivos da sessão dependem uns dos outros: vêm todos juntos ou nenhum
+            if not os.path.exists(os.path.join(DATA_DIR, _SESSAO[-1])):
+                for nome in _SESSAO:
+                    if os.path.exists(os.path.join(pasta, nome)):
+                        _copiar(os.path.join(pasta, nome), os.path.join(DATA_DIR, nome))
+        with open(_MARCA_PYTHON_STORE, "w", encoding="utf-8") as f:
+            f.write("ok")
+    except OSError as e:
+        print(f"⚠️ Não foi possível trazer os dados da versão antiga: {e}")
+
+
+if "--testar" not in sys.argv:  # a conferência do programa montado não mexe nos dados
+    _migrar_dados_antigos()
+    _migrar_python_store()
 
 LOGIN_FILE = os.path.join(DATA_DIR, "login.txt")
 SESSION_FILE = os.path.join(DATA_DIR, "session")
 # Cópia da sessão deixada pela versão antiga (também é apagada ao sair)
 SESSION_FILE_ANTIGA = os.path.join(_PASTA_DATA_ANTIGA, "session")
+
+
+def arquivos_de_acesso():
+    """Tudo o que dá acesso à conta neste computador. É o que o botão Sair apaga."""
+    arquivos = [SESSION_FILE + ".session", SESSION_FILE + ".session-journal",
+                SESSION_FILE_ANTIGA + ".session", LOGIN_FILE]
+    if INSTALADO:  # as cópias que ficaram na pasta do Python da Store
+        arquivos += [os.path.join(pasta, nome) for pasta in _pastas_python_store() for nome in _SESSAO]
+    return arquivos
 
 # Interface
 WINDOW_WIDTH = 720
