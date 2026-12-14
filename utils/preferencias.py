@@ -19,6 +19,7 @@ import shutil
 import uuid
 
 from config import DATA_DIR
+from utils import erros
 
 PASTA_DATA = DATA_DIR
 ARQUIVO_PREFERENCIAS = os.path.join(PASTA_DATA, "preferencias.json")
@@ -48,8 +49,21 @@ def carregar():
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:
-        print(f"⚠️ Não foi possível ler {ARQUIVO_PREFERENCIAS}: {e}")
+        guardar_ilegivel(ARQUIVO_PREFERENCIAS, "O arquivo com o rascunho e as preferências", e)
     return prefs
+
+
+def guardar_ilegivel(caminho, descricao, erro):
+    """Põe de lado um arquivo que não pôde ser lido, para o próximo salvamento não gravar por cima
+    dele, e avisa o usuário"""
+    erros.registrar(f"Não foi possível ler {caminho}", erro)
+    copia = caminho + ".corrompido"
+    try:
+        os.replace(caminho, copia)
+    except OSError:
+        erros.avisar(f"{descricao} não pôde ser lido. Feche o app e tente de novo.")
+        return
+    erros.avisar(f"{descricao} não pôde ser lido, e o app começou um novo. O anterior foi guardado em:\n{copia}")
 
 
 def _gravar_json(caminho, dados):
@@ -125,12 +139,13 @@ def carregar_modelos():
                 anexos = [a for a in anexos if isinstance(a, str)] if isinstance(anexos, list) else []
                 modelos.append({"nome": m["nome"], "texto": m["texto"],
                                 "anexos": [os.path.join(PASTA_ANEXOS_MODELOS, *a.split("/")) for a in anexos]})
-        _limpar_anexos_sem_modelo(modelos)
+        if not os.path.exists(ARQUIVO_MODELOS + ".corrompido"):  # os anexos ainda podem ser recuperados
+            _limpar_anexos_sem_modelo(modelos)
         return modelos
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as e:
-        print(f"⚠️ Não foi possível ler {ARQUIVO_MODELOS}: {e}")
+        guardar_ilegivel(ARQUIVO_MODELOS, "O arquivo de modelos", e)
         return []
 
 

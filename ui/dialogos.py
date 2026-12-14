@@ -9,13 +9,14 @@ from datetime import datetime
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
                              QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
-                             QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+                             QPushButton, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
                              QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ui import styles as estilo
-from telegram import mensagens
+from telegram import conexao, mensagens
 from ui.tarefas import PorGrupoThread
 from utils import historico
+from utils.erros import registrar as registrar_erro
 from utils.group_manager import GroupManager
 
 ESTILO_TABELA = f"""
@@ -64,6 +65,21 @@ def _tabela(colunas, linhas):
         cabecalho.setSectionResizeMode(j, QHeaderView.ResizeMode.Stretch if esticar
                                        else QHeaderView.ResizeMode.ResizeToContents)
     return tabela
+
+
+class _LinhaInteira(QStyledItemDelegate):
+    """Reserva espaço para o texto inteiro. A medida do Qt ignora o espaçamento definido no estilo
+    e, quando o texto passa por pouco da largura, corta a última linha."""
+
+    MARGEM = 24
+
+    def sizeHint(self, opcao, indice):
+        tamanho = super().sizeHint(opcao, indice)
+        largura = self.parent().columnWidth(indice.column()) - self.MARGEM
+        texto = opcao.fontMetrics.boundingRect(0, 0, max(largura, 50), 10000, Qt.TextFlag.TextWordWrap,
+                                               indice.data() or "")
+        tamanho.setHeight(max(tamanho.height(), texto.height() + 18))
+        return tamanho
 
 
 # =============================================================================
@@ -250,6 +266,9 @@ class HistoricoDialog(QDialog):
         self.accept()
 
     def _ver_visualizacoes(self):
+        if conexao.sem_rede(self.telegram_client):
+            QMessageBox.warning(self, "Sem conexão", "Você está sem internet. Tente de novo quando ela voltar.")
+            return
         VisualizacoesDialog(self, self.telegram_client, self.loop, self.entidades,
                             self.disparos[self.lista.currentRow()]).exec()
 
@@ -297,6 +316,7 @@ class HistoricoDialog(QDialog):
             QMessageBox.warning(self, "Erro", "Não foi possível gravar. Se a planilha estiver aberta no Excel, "
                                               "feche-a e tente de novo.")
         except Exception as e:
+            registrar_erro("Erro ao exportar para Excel", e)
             QMessageBox.warning(self, "Erro", f"Não foi possível exportar:\n{e}")
         else:
             QMessageBox.information(self, "Exportado", f"Planilha salva em:\n{caminho}")
@@ -384,6 +404,7 @@ class VisualizacoesDialog(QDialog):
             ])
         nova = _tabela(["Grupo", "Viram", "Ainda não viram"], linhas)
         nova.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        nova.setItemDelegate(_LinhaInteira(nova))
         self.layout().replaceWidget(self.tabela, nova)
         self.tabela.deleteLater()
         self.tabela = nova
@@ -411,9 +432,9 @@ class ListarAgendadosThread(QThread):
 
     _vivas = set()  # evita que o Python destrua a thread ainda em execução se a janela for fechada
 
-    def __init__(self, client, loop, grupos):
+    def __init__(self, telegram_client_manager, loop, grupos):
         super().__init__()
-        self.client = client
+        self.telegram_client_manager = telegram_client_manager
         self.loop = loop
         self.grupos = grupos
         self.cancelado = False
@@ -425,21 +446,30 @@ class ListarAgendadosThread(QThread):
         try:
             asyncio.run_coroutine_threadsafe(self._listar(itens, erros), self.loop).result()
         except Exception as e:
-            erros.append(f"Erro inesperado: {e}")
+            registrar_erro("Erro inesperado ao consultar agendamentos", e)
+            erros.append(f"Erro inesperado: {mensagens.explicar_erro(e)}")
         self.concluido.emit(itens, erros)
 
-    async def _listar(self, itens, erros):
+    async def _consultar(self, entity):
         from telethon import functions
+        return await self.telegram_client_manager.client(
+            functions.messages.GetScheduledHistoryRequest(peer=entity, hash=0))
 
+    async def _listar(self, itens, erros):
         for i, grupo in enumerate(self.grupos, 1):
             if self.cancelado:
                 return
             try:
-                res = await self.client(functions.messages.GetScheduledHistoryRequest(
-                    peer=grupo["entity"], hash=0))
+                res = await conexao.acompanhar(
+                    self.telegram_client_manager, self._consultar(grupo["entity"]))
                 itens.extend(self._agrupar(grupo, res.messages))
             except Exception as e:
-                erros.append(f"{grupo['nome']}: {e}")
+                print(f"✗ {grupo['nome']}: {e!r}")
+                parar = isinstance(e, (conexao.SemConexao, *mensagens.SESSAO_ENCERRADA))
+                erros.extend(f"{g['nome']}: {mensagens.explicar_erro(e)}"
+                             for g in (self.grupos[i - 1:] if parar else [grupo]))
+                if parar:
+                    return
             self.progresso.emit(i, len(self.grupos))
             await asyncio.sleep(0.2)
 
@@ -538,7 +568,7 @@ class AgendamentosDialog(QDialog):
             return
         self.label_status.setText(f"⏳ Consultando {len(grupos)} grupo(s) no Telegram...")
         self.barra.setValue(0)
-        self.thread_listar = ListarAgendadosThread(self.telegram_client.client, self.loop, grupos)
+        self.thread_listar = ListarAgendadosThread(self.telegram_client, self.loop, grupos)
         self.thread_listar.progresso.connect(self._progresso)
         self.thread_listar.concluido.connect(self._ao_listar)
         self._atualizar_botoes()
@@ -557,6 +587,11 @@ class AgendamentosDialog(QDialog):
         grupos = {i["grupo_id"] for i in self.itens}
         if self.itens:
             texto = f"{len(self.itens)} envio(s) agendado(s) em {len(grupos)} grupo(s)."
+        elif erros and len(erros) >= len(self._grupos_consultados):
+            motivo = erros[0].removeprefix(f"{self._grupos_consultados[0]['nome']}: ")
+            self.label_status.setText(f"⚠️ Não foi possível consultar os agendamentos: {motivo}.\n"
+                                      "Clique em Atualizar para tentar de novo.")
+            return
         else:
             texto = "Nenhum agendamento encontrado."
         if len(self._grupos_consultados) < len(self.grupos):

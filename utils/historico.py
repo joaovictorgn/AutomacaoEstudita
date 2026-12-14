@@ -43,13 +43,8 @@ def carregar():
         return [_atualizar_formato(d) for d in dados] if isinstance(dados, list) else []
     except FileNotFoundError:
         return []
-    except (OSError, ValueError) as e:
-        print(f"⚠️ Não foi possível ler {ARQUIVO_HISTORICO}: {e}")
-        # Guarda o arquivo ilegível, para o próximo disparo não gravar por cima dele
-        try:
-            os.replace(ARQUIVO_HISTORICO, ARQUIVO_HISTORICO + ".corrompido")
-        except OSError:
-            pass
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        preferencias.guardar_ilegivel(ARQUIVO_HISTORICO, "O histórico de disparos", e)
         return []
 
 

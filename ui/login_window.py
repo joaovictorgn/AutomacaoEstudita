@@ -12,7 +12,9 @@ import os
 from config import WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_TITLE, TRANSITION_DURATION, LOGIN_FILE, SESSION_FILE
 from utils.icone import identificar_janela
 from utils.login_manager import LoginManager
+from telegram import conexao
 from telegram.client import TelegramClientManager, traduzir_erro
+from utils.erros import registrar as registrar_erro
 
 
 class LoginWindow(QWidget):
@@ -88,7 +90,8 @@ class LoginWindow(QWidget):
         
         self.titulo = QLabel("Login")
         
-        self.label_status = QLabel("Insira seu API ID:")
+        self.label_api_id = QLabel("Insira seu API ID:")
+        self.label_status = self._criar_label_status()
         
         self.input_api_id = QLineEdit()
         self.input_api_id.setPlaceholderText("Seu API ID")
@@ -114,7 +117,7 @@ class LoginWindow(QWidget):
         # Adicionar widgets ao container
         layout_container.addWidget(self.titulo, alignment=Qt.AlignmentFlag.AlignCenter)
         layout_container.addSpacing(20)
-        layout_container.addWidget(self.label_status, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout_container.addWidget(self.label_api_id, alignment=Qt.AlignmentFlag.AlignLeft)
         layout_container.addWidget(self.input_api_id)
         layout_container.addSpacing(10)
         layout_container.addWidget(self.label_hash, alignment=Qt.AlignmentFlag.AlignLeft)
@@ -122,6 +125,7 @@ class LoginWindow(QWidget):
         layout_container.addSpacing(10)
         layout_container.addWidget(self.label_telefone, alignment=Qt.AlignmentFlag.AlignLeft)
         layout_container.addWidget(self.input_telefone)
+        layout_container.addWidget(self.label_status)
         layout_container.addSpacing(20)
         layout_container.addWidget(self.botao_enviar_codigo, alignment=Qt.AlignmentFlag.AlignCenter)
         
@@ -212,30 +216,75 @@ class LoginWindow(QWidget):
         
     TELA_LOGIN = 0
     TELA_ENTRANDO = 3
-    LIMITE_ENTRADA_DIRETA = 20  # segundos
+    LIMITE_RESPOSTA = 30        # segundos de espera pelo Telegram em cada etapa do login
+    INTERVALO_TENTATIVAS = 8    # segundos entre as tentativas de entrar sem internet
 
     def criar_tela_entrando(self):
         """Aviso mostrado enquanto o app entra com a sessão salva"""
         tela = QWidget()
         layout = QVBoxLayout(tela)
-        label = QLabel("Entrando na sua conta...")
-        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(label)
+        self.label_entrando = QLabel("Entrando na sua conta...")
+        self.label_entrando.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.label_entrando.setWordWrap(True)
+
+        # Só aparecem se não der para conectar
+        self.botao_tentar = QPushButton("Tentar agora")
+        self.botao_tentar.setFixedSize(220, 45)
+        self.botao_tentar.clicked.connect(self._tentar_entrar_agora)
+        self.botao_outra_conta = QPushButton("Entrar com outra conta")
+        self.botao_outra_conta.setFixedWidth(220)
+        self.botao_outra_conta.clicked.connect(self._desistir_entrada_direta)
+
+        layout.addStretch()
+        layout.addWidget(self.label_entrando)
+        layout.addSpacing(20)
+        for botao in (self.botao_tentar, self.botao_outra_conta):
+            botao.hide()
+            layout.addWidget(botao, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
         self.stack.addWidget(tela)
 
+    def _mostrar_falha_entrada(self, motivo):
+        self.label_entrando.setText(f"{motivo}\n\nO app tenta de novo sozinho a cada poucos segundos.")
+        self.botao_tentar.setEnabled(True)
+        self.botao_tentar.show()
+        self.botao_outra_conta.show()
+
+    def _tentar_entrar_agora(self):
+        self.label_entrando.setText("Entrando na sua conta...")
+        self.botao_tentar.setEnabled(False)
+        self.loop.call_soon_threadsafe(self._tentar_ja.set)
+
+    def _desistir_entrada_direta(self):
+        self._entrada.cancel()
+        self._set_label_text("")
+        self.stack.setCurrentIndex(self.TELA_LOGIN)
+
     async def _entrar_direto_async(self, api_id, api_hash):
-        """Entra com a sessão salva. Nunca pede código: se ela não valer mais, mostra o formulário."""
-        aviso = "Insira seu API ID:"
-        try:
-            await asyncio.wait_for(self.telegram_client.conectar(api_id, api_hash),
-                                   self.LIMITE_ENTRADA_DIRETA)
-            if await asyncio.wait_for(self.telegram_client.esta_autorizado(), self.LIMITE_ENTRADA_DIRETA):
-                self.login_sucesso.emit()
-                return
-        except Exception as e:
-            print(f"Não foi possível entrar direto: {e!r}")
-            aviso = ("O Telegram demorou a responder. Tente de novo."
-                     if isinstance(e, asyncio.TimeoutError) else traduzir_erro(e))
+        """Entra com a sessão salva. Nunca pede código: se ela não valer mais, mostra o formulário.
+        Sem internet, continua tentando em vez de pedir o login à toa."""
+        self._tentar_ja = asyncio.Event()
+        while True:
+            try:
+                await conexao.exigir_conexao()
+                await asyncio.wait_for(self.telegram_client.conectar(api_id, api_hash), self.LIMITE_RESPOSTA)
+                if await asyncio.wait_for(self.telegram_client.esta_autorizado(), self.LIMITE_RESPOSTA):
+                    self.login_sucesso.emit()
+                    return
+                aviso = "Sua sessão foi encerrada. Entre de novo."
+                break
+            except (ConnectionError, asyncio.TimeoutError) as e:
+                motivo = traduzir_erro(e)
+                print(f"Não foi possível entrar direto: {e!r}")
+                self._na_interface.emit(lambda texto=motivo: self._mostrar_falha_entrada(texto))
+            except Exception as e:
+                aviso = traduzir_erro(e)
+                break
+            try:
+                await asyncio.wait_for(self._tentar_ja.wait(), self.INTERVALO_TENTATIVAS)
+            except asyncio.TimeoutError:
+                pass
+            self._tentar_ja.clear()
         self._atualizar_label_status(aviso)
         self._na_interface.emit(lambda: self.stack.setCurrentIndex(self.TELA_LOGIN))
 
@@ -253,7 +302,7 @@ class LoginWindow(QWidget):
 
     def _voltar_para_inicio(self):
         self.input_codigo.clear()
-        self._set_label_text("Insira seu API ID:")
+        self._set_label_text("")
         self.trocar_tela_animada(0)
 
     def aplicar_fontes(self):
@@ -286,7 +335,7 @@ class LoginWindow(QWidget):
             print(f"✓ Dados salvos em {LOGIN_FILE}")
             return True
         except Exception as e:
-            print(f"✗ Erro ao salvar dados: {e}")
+            registrar_erro("Erro ao salvar os dados de login", e)
             return False
     
     def carregar_dados_login(self):
@@ -314,7 +363,7 @@ class LoginWindow(QWidget):
             return api_id, api_hash, telefone
             
         except Exception as e:
-            print(f"✗ Erro ao carregar dados: {e}")
+            registrar_erro("Erro ao ler os dados de login", e)
             return None, None, None
     
     def carregar_telefone_salvo(self):
@@ -337,7 +386,8 @@ class LoginWindow(QWidget):
 
         if self._entrada_direta:
             if api_id and api_id.isdigit() and api_hash:
-                asyncio.run_coroutine_threadsafe(self._entrar_direto_async(api_id, api_hash), self.loop)
+                self._entrada = asyncio.run_coroutine_threadsafe(
+                    self._entrar_direto_async(api_id, api_hash), self.loop)
                 return
             self.stack.setCurrentIndex(self.TELA_LOGIN)
 
@@ -351,7 +401,7 @@ class LoginWindow(QWidget):
             
             # Resetar cor depois de 2 segundos
             QTimer.singleShot(2000, lambda: self.label_status.setStyleSheet(""))
-            QTimer.singleShot(2000, lambda: self.label_status.setText("Insira seu API ID:"))
+            QTimer.singleShot(2000, lambda: self.label_status.setText(""))
     
     # =========================================================================
             
@@ -420,11 +470,12 @@ class LoginWindow(QWidget):
         print("_enviar_codigo_async() INICIADO!")
         print("=" * 80)
         try:
-            await self.telegram_client.conectar(int(api_id), api_hash)
+            await conexao.exigir_conexao()
+            await asyncio.wait_for(self.telegram_client.conectar(int(api_id), api_hash), self.LIMITE_RESPOSTA)
             print("[1/4] ✓ Cliente conectado!")
             
             print("[2/4] Verificando autorização...")
-            autorizado = await self.telegram_client.esta_autorizado()
+            autorizado = await asyncio.wait_for(self.telegram_client.esta_autorizado(), self.LIMITE_RESPOSTA)
             print(f"[2/4] Status de autorização: {autorizado}")
             
             if autorizado:
@@ -435,7 +486,8 @@ class LoginWindow(QWidget):
                 self._atualizar_label_status("Já logado ✅")
                 return
             
-            resultado = await self.telegram_client.enviar_codigo(telefone)
+            resultado = await asyncio.wait_for(self.telegram_client.enviar_codigo(telefone),
+                                               self.LIMITE_RESPOSTA)
             print(f"[3/4] ✓ Código enviado! Resultado: {resultado}")
             
             print("[4/4] Atualizando UI...")
@@ -477,12 +529,15 @@ class LoginWindow(QWidget):
             return
         
         self.botao_confirmar_codigo.setEnabled(False)
+        self._set_label_text("Confirmando...")
         asyncio.run_coroutine_threadsafe(self._confirmar_codigo_async(codigo), self.loop)
         
     async def _confirmar_codigo_async(self, codigo):
         """Confirma código async"""
         try:
-            sucesso, requer_2fa, msg = await self.telegram_client.fazer_login(codigo)
+            await conexao.exigir_conexao(self.telegram_client.client)
+            sucesso, requer_2fa, msg = await asyncio.wait_for(
+                self.telegram_client.fazer_login(codigo), self.LIMITE_RESPOSTA)
             print(f"Resultado fazer_login: sucesso={sucesso}, requer_2fa={requer_2fa}, msg={msg}")
             
             if sucesso:
@@ -517,13 +572,16 @@ class LoginWindow(QWidget):
             return
         
         self.botao_confirmar_senha.setEnabled(False)
+        self._set_label_text("Confirmando...")
         asyncio.run_coroutine_threadsafe(self._confirmar_senha_async(senha), self.loop)
         
     async def _confirmar_senha_async(self, senha):
         """Confirma senha async"""
         print(f"_confirmar_senha_async iniciado")
         try:
-            sucesso, msg = await self.telegram_client.fazer_login_2fa(senha)
+            await conexao.exigir_conexao(self.telegram_client.client)
+            sucesso, msg = await asyncio.wait_for(
+                self.telegram_client.fazer_login_2fa(senha), self.LIMITE_RESPOSTA)
             print(f"Resultado fazer_login_2fa: sucesso={sucesso}, msg={msg}")
             
             if sucesso:

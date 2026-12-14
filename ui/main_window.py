@@ -7,7 +7,7 @@ import html
 import asyncio
 import random
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timezone
 
 from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
                               QTextEdit, QLineEdit, QListWidget, QProgressBar,
@@ -23,11 +23,12 @@ from PyQt6.QtGui import (QDesktopServices, QFont, QImageReader, QPixmap, QTextCu
 from config import (WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTERVALO_MAX, INTERVALO_MEDIO,
                     VERSAO)
 from controllers.message_controller import MessageController
-from telegram import mensagens
-from ui.tarefas import PorGrupoThread
+from telegram import conexao, mensagens
+from ui.tarefas import PorGrupoThread, TarefaThread
 from utils.group_manager import GroupManager
 from utils.icone import identificar_janela
-from utils import atualizacao, historico, preferencias
+from utils import atualizacao, erros, historico, preferencias
+from utils.erros import registrar as registrar_erro
 
 try:
     from ui import styles as estilo
@@ -39,6 +40,15 @@ def chave_ordenacao_texto(texto):
     """Chave para ordem alfabética sem diferenciar maiúsculas nem acentos (Álvaro junto do A)"""
     sem_acento = unicodedata.normalize("NFKD", texto or "")
     return "".join(c for c in sem_acento if not unicodedata.combining(c)).casefold().strip()
+
+
+def formatar_telefone(numero):
+    """"5511999999999" -> "+55 (11) 99999-9999". Números de outros países ficam só com o "+"."""
+    digitos = re.sub(r"\D", "", numero or "")
+    brasil = re.fullmatch(r"55(\d{2})(\d{4,5})(\d{4})", digitos)
+    if brasil:
+        return "+55 ({}) {}-{}".format(*brasil.groups())
+    return f"+{digitos}" if digitos else ""
 
 
 def telegram_para_html(texto):
@@ -100,141 +110,95 @@ class CarregarGruposThread(QThread):
     concluido = pyqtSignal(list)
     erro = pyqtSignal(str)
 
-    def __init__(self, telegram_client_manager):
+    def __init__(self, telegram_client_manager, loop):
         super().__init__()
         self.telegram_client_manager = telegram_client_manager
+        self.loop = loop
+
+    LIMITE = 120  # segundos, mesmo com a internet funcionando
 
     def run(self):
         """Executa carregamento"""
-        print("CarregarGruposThread iniciada!")
-
+        manager = self.telegram_client_manager
         try:
-            # Verificar se o cliente tem loop
-            if not hasattr(self.telegram_client_manager.client, '_loop'):
-                print("ERRO: Cliente não tem _loop!")
-                self.erro.emit("Cliente não tem event loop configurado")
-                return
-
-            client_loop = self.telegram_client_manager.client._loop
-            print(f"Loop do cliente: {client_loop}")
-            print(f"Loop está rodando: {client_loop.is_running()}")
-
-            if not client_loop.is_running():
-                print("AVISO: Loop não está rodando!")
-
-            print("Executando _carregar com run_coroutine_threadsafe...")
-
-            # Usar run_coroutine_threadsafe para executar no loop correto
-            future = asyncio.run_coroutine_threadsafe(
-                self._carregar(),
-                client_loop
-            )
-
-            print("Aguardando resultado...")
-            # Aguardar conclusão com timeout
-            result = future.result(timeout=30)
-            print(f"Resultado: {result}")
-
-        except TimeoutError:
-            print("TIMEOUT: Operação demorou mais de 30 segundos!")
-            self.erro.emit("Timeout ao carregar grupos")
+            grupos = asyncio.run_coroutine_threadsafe(
+                asyncio.wait_for(conexao.acompanhar(manager, self._carregar()), self.LIMITE),
+                self.loop).result()
         except Exception as e:
-            print(f"ERRO no run(): {e}")
-            import traceback
-            traceback.print_exc()
-            self.erro.emit(str(e))
-
-        print("Thread finalizada!")
+            registrar_erro("Erro ao carregar os grupos", e)
+            self.erro.emit(mensagens.explicar_erro(e))
+        else:
+            self.concluido.emit(grupos)
 
     async def _carregar(self):
-        """Carrega grupos"""
-        print("_carregar() iniciado!")
-        try:
-            print("Usando cliente principal diretamente...")
-            # Usar o cliente PRINCIPAL (já autenticado)
-            client = self.telegram_client_manager.client
+        """Busca os grupos e retorna os que interessam, já processados"""
+        client = self.telegram_client_manager.client
+        if client is None:
+            raise conexao.SemConexao()
+        # Buscar grupos
+        dialogs = await client.get_dialogs(limit=500)
+        print(f"Total de diálogos: {len(dialogs)}")
 
-            print(f"Cliente: {client}")
-            print(f"Cliente conectado: {client.is_connected()}")
+        # Filtrar apenas grupos
+        grupos = [d for d in dialogs if d.is_group]
+        print(f"Total de grupos: {len(grupos)}")
 
-            if not client.is_connected():
-                print("Cliente não conectado, conectando...")
-                await client.connect()
+        # Ignorar grupos dos quais o usuário saiu (ou foi removido) mas que ficaram no histórico
+        grupos_ativos = [d for d in grupos if GroupManager.ainda_participa(d)]
+        for d in grupos:
+            if d not in grupos_ativos:
+                print(f"Grupo ignorado (não participa mais): {d.name}")
+        print(f"Grupos que ainda participa: {len(grupos_ativos)} (ignorados: {len(grupos) - len(grupos_ativos)})")
+        grupos = grupos_ativos
 
-            print("Verificando autorização...")
-            if not await client.is_user_authorized():
-                raise Exception("Cliente não está autorizado. Faça login novamente.")
+        # FILTRO FIXO: Apenas grupos com "Administrativo", "Estratégia" ou "Pedagógico" no nome
+        grupos_filtrados = []
+        for grupo in grupos:
+            nome = grupo.name or ""
+            # Verificar se contém as palavras-chave (case-insensitive)
+            if ("administrativo" in nome.lower()
+                or "pedagógico" in nome.lower()
+                or "pedagogico" in nome.lower()
+                or "estrategia" in nome.lower()
+                or "estratégia" in nome.lower()
+                or "redação" in nome.lower()
+                or "redacao" in nome.lower()
+                or "português" in nome.lower()
+                or "portugues" in nome.lower()):
+                grupos_filtrados.append(grupo)
 
-            print("Cliente autorizado! Buscando diálogos...")
+        print(f"Grupos após filtro base (Administrativo/Pedagógico/Estratégia): {len(grupos_filtrados)}")
 
-            # Buscar grupos
-            dialogs = await client.get_dialogs(limit=500)
-            print(f"Total de diálogos: {len(dialogs)}")
+        # Processar apenas os grupos filtrados
+        print("Processando grupos...")
+        grupos_processados = [GroupManager.processar_grupo(d) for d in grupos_filtrados]
 
-            # Filtrar apenas grupos
-            grupos = [d for d in dialogs if d.is_group]
-            print(f"Total de grupos: {len(grupos)}")
+        grupos_processados, removidos = GroupManager.remover_duplicados(grupos_processados)
+        for r in removidos:
+            print(f"Grupo duplicado ignorado: {r['nome']} (ID: {r['id']})")
 
-            # Ignorar grupos dos quais o usuário saiu (ou foi removido) mas que ficaram no histórico
-            grupos_ativos = [d for d in grupos if GroupManager.ainda_participa(d)]
-            for d in grupos:
-                if d not in grupos_ativos:
-                    print(f"Grupo ignorado (não participa mais): {d.name}")
-            print(f"Grupos que ainda participa: {len(grupos_ativos)} (ignorados: {len(grupos) - len(grupos_ativos)})")
-            grupos = grupos_ativos
+        # Data da última mensagem de cada grupo (usada para ordenar a lista)
+        datas = {}
+        for d in grupos_filtrados:
+            ts = d.date.timestamp() if getattr(d, 'date', None) else 0
+            datas[d.id] = ts
+            id_entidade = getattr(d.entity, 'id', None)
+            if id_entidade is not None:
+                datas.setdefault(id_entidade, ts)
+        for g in grupos_processados:
+            id_entidade = getattr(g.get('entity'), 'id', None)
+            g['ultima_msg_ts'] = datas.get(g.get('id'), datas.get(id_entidade, 0))
 
-            # FILTRO FIXO: Apenas grupos com "Administrativo", "Estratégia" ou "Pedagógico" no nome
-            grupos_filtrados = []
-            for grupo in grupos:
-                nome = grupo.name or ""
-                # Verificar se contém as palavras-chave (case-insensitive)
-                if ("administrativo" in nome.lower()
-                    or "pedagógico" in nome.lower()
-                    or "pedagogico" in nome.lower()
-                    or "estrategia" in nome.lower()
-                    or "estratégia" in nome.lower()
-                    or "redação" in nome.lower()
-                    or "redacao" in nome.lower()
-                    or "português" in nome.lower()
-                    or "portugues" in nome.lower()):
-                    grupos_filtrados.append(grupo)
-
-            print(f"Grupos após filtro base (Administrativo/Pedagógico/Estratégia): {len(grupos_filtrados)}")
-
-            # Processar apenas os grupos filtrados
-            print("Processando grupos...")
-            grupos_processados = [GroupManager.processar_grupo(d) for d in grupos_filtrados]
-
-            grupos_processados, removidos = GroupManager.remover_duplicados(grupos_processados)
-            for r in removidos:
-                print(f"Grupo duplicado ignorado: {r['nome']} (ID: {r['id']})")
-
-            # Data da última mensagem de cada grupo (usada para ordenar a lista)
-            datas = {}
-            for d in grupos_filtrados:
-                ts = d.date.timestamp() if getattr(d, 'date', None) else 0
-                datas[d.id] = ts
-                id_entidade = getattr(d.entity, 'id', None)
-                if id_entidade is not None:
-                    datas.setdefault(id_entidade, ts)
-            for g in grupos_processados:
-                id_entidade = getattr(g.get('entity'), 'id', None)
-                g['ultima_msg_ts'] = datas.get(g.get('id'), datas.get(id_entidade, 0))
-
-            print(f"Total de grupos processados: {len(grupos_processados)}")
-            print("Emitindo sinal concluido...")
-            self.concluido.emit(grupos_processados)
-            print("Sinal emitido com sucesso!")
-
-        except Exception as e:
-            print(f"ERRO em _carregar: {e}")
-            import traceback
-            traceback.print_exc()
-            self.erro.emit(str(e))
+        print(f"Total de grupos processados: {len(grupos_processados)}")
+        return grupos_processados
 
 
 class EnvioCancelado(Exception):
-    """O usuário cancelou enquanto o envio esperava o prazo pedido pelo Telegram"""
+    """O usuário cancelou enquanto o envio esperava (o Telegram ou a internet)"""
+
+    def __init__(self, talvez_entregue=False):
+        super().__init__()
+        self.talvez_entregue = talvez_entregue  # a internet caiu antes da confirmação
 
 
 class EnviarTesteThread(QThread):
@@ -251,12 +215,13 @@ class EnviarTesteThread(QThread):
 
     def run(self):
         try:
-            future = asyncio.run_coroutine_threadsafe(self._enviar(), self.loop)
-            future.result(timeout=1800)  # um arquivo grande demora a subir
+            # Sem prazo enquanto houver internet, porque um arquivo grande demora a subir
+            asyncio.run_coroutine_threadsafe(
+                conexao.acompanhar(self.telegram_client_manager, self._enviar()), self.loop).result()
             self.concluido.emit(True, "")
         except Exception as e:
-            print(f"Erro ao enviar teste: {e}")
-            self.concluido.emit(False, str(e) or type(e).__name__)
+            registrar_erro("Erro ao enviar teste", e)
+            self.concluido.emit(False, mensagens.explicar_erro(e))
 
     async def _enviar(self):
         # 'me' = conversa do usuário consigo mesmo (Mensagens Salvas)
@@ -319,13 +284,11 @@ class DisparoGruposThread(QThread):
         try:
             future.result()  # Aguarda a conclusão das mensagens
         except Exception as e:
-            print(f"Erro ao processar fila de mensagens: {e}")
-            import traceback
-            traceback.print_exc()
+            registrar_erro("Erro inesperado no disparo", e)
             for grupo in self.grupos:
                 if grupo['id'] not in self._ids_processados:
                     self.pendentes.append({"grupo": grupo, "datas": self._datas_do_grupo(grupo),
-                                           "erro": f"erro inesperado: {e}"})
+                                           "erro": f"erro inesperado: {mensagens.explicar_erro(e)}"})
 
         self.finalizado.emit()
 
@@ -356,13 +319,37 @@ class DisparoGruposThread(QThread):
         """Apaga a parte que já tinha saído. Se não conseguir, guarda o envio incompleto em "erro"."""
         try:
             if envio["agendado"]:
-                await mensagens.apagar_agendadas(client, entity, envio["ids"])
+                desfazer = mensagens.apagar_agendadas(client, entity, envio["ids"])
             else:
-                await client.delete_messages(entity, envio["ids"], revoke=True)
+                desfazer = self._apagar(client, entity, envio["ids"])
+            await conexao.acompanhar(self.telegram_client_manager, desfazer)
         except Exception as e:
             print(f"⚠️ Não foi possível desfazer o envio incompleto: {e!r}")
             envio["edicao"] = envio["edicao"] or envio["ids"][0]
             erro.envio_incompleto = envio
+
+    @staticmethod
+    async def _apagar(client, entity, ids):
+        await client.delete_messages(entity, ids, revoke=True)
+
+    async def _enviar_acompanhado(self, client, entity, mensagem, indice, data_agendada):
+        """Envia uma parte. Se a internet cair, espera ela voltar (ou o usuário cancelar)."""
+        manager = self.telegram_client_manager
+        while conexao.sem_rede(manager) and not self.cancelado:
+            await asyncio.sleep(0.5)
+        if self.cancelado:
+            raise EnvioCancelado()
+        if data_agendada and data_agendada <= datetime.now(timezone.utc):
+            raise ValueError("a data do agendamento passou antes de a mensagem ser agendada")
+        try:
+            return await conexao.acompanhar(
+                manager, mensagens.enviar_parte(client, entity, mensagem, self._partes[indice],
+                                                self._midias_prontas.get(indice), data_agendada),
+                limite=None, cancelado=lambda: self.cancelado)
+        except conexao.SemConexao as e:
+            if self.cancelado:
+                raise EnvioCancelado(e.talvez_entregue) from e
+            raise
 
     async def _enviar_parte(self, client, entity, mensagem, indice, data_agendada):
         """Envia uma das partes da mensagem. Se o Telegram pedir para esperar, espera e tenta de novo."""
@@ -372,8 +359,7 @@ class DisparoGruposThread(QThread):
         esperas = 0
         while True:
             try:
-                criadas = await mensagens.enviar_parte(client, entity, mensagem, parte,
-                                                       self._midias_prontas.get(indice), data_agendada)
+                criadas = await self._enviar_acompanhado(client, entity, mensagem, indice, data_agendada)
                 break
             except errors.FloodWaitError as e:
                 esperas += 1
@@ -436,6 +422,7 @@ class DisparoGruposThread(QThread):
             mensagem = GroupManager.personalizar_mensagem_grupo(self.mensagem_template, nome_aluno)
 
             erro = None
+            duvida = False  # cancelado sem internet, sem saber se a última mensagem chegou
             datas_faltantes = []
             enviados = 0
             envios = self.registro.setdefault(grupo['id'], [])
@@ -453,6 +440,7 @@ class DisparoGruposThread(QThread):
                 except EnvioCancelado as e:
                     if hasattr(e, "envio_incompleto"):
                         envios.append(e.envio_incompleto)
+                    duvida = e.talvez_entregue
                     break
                 except Exception as e:
                     incompleto = getattr(e, "envio_incompleto", None)
@@ -463,6 +451,9 @@ class DisparoGruposThread(QThread):
                         self.motivo_parada = "o Telegram limitou os envios desta conta; tente mais tarde"
                         self.cancelado = True
                         e = self.motivo_parada
+                    elif isinstance(e, mensagens.SESSAO_ENCERRADA):
+                        self.motivo_parada = mensagens.explicar_erro(e)  # nenhum outro vai funcionar
+                        self.cancelado = True
                     texto_erro = mensagens.explicar_erro(e) if isinstance(e, Exception) else e
                     if incompleto:
                         texto_erro += " (uma parte da mensagem chegou ao grupo)"
@@ -487,8 +478,9 @@ class DisparoGruposThread(QThread):
 
             # Cancelado no meio das datas deste grupo: o que faltou fica pendente
             if self.cancelado and not erro and enviados < por_grupo:
-                self.pendentes.append({"grupo": grupo, "datas": datas[enviados:],
-                                       "erro": self.motivo_parada})
+                self.pendentes.append({"grupo": grupo, "datas": datas[enviados:], "erro":
+                                       "cancelado sem internet: a mensagem pode ter chegado; confira no grupo "
+                                       "antes de reenviar" if duvida else self.motivo_parada})
             self._ids_processados.add(grupo['id'])
 
             if erro:
@@ -536,6 +528,8 @@ class MainWindow(QWidget):
     logout_concluido = pyqtSignal()    # o AppController (main.py) volta para a tela de login
     _info_usuario = pyqtSignal(str)    # texto vindo da thread do Telegram
     _atualizacao = pyqtSignal(dict)    # versão nova encontrada (vem de outra thread)
+    _conexao = pyqtSignal(str)         # estado novo da conexão (vem da thread do Telegram)
+    _sessao_encerrada = pyqtSignal()   # a conta foi desconectada deste app pelo Telegram
 
     def __init__(self, telegram_client, loop):
         super().__init__()
@@ -555,6 +549,8 @@ class MainWindow(QWidget):
         self._modo_reenvio = False           # True enquanto roda um reenvio aos que falharam
         self._id_historico = None            # registro do último disparo no histórico
         self._fechar_sem_confirmar = False   # True ao sair da conta
+        self._sessao_perdida_avisada = False
+        self._erro_preferencias_avisado = False
         self._ano_inicial = None             # ano de filtro salvo, aplicado quando os anos carregarem
         self.todos_grupos = []
         self.grupos_filtrados = []  # grupos que passam nos filtros atuais
@@ -566,7 +562,8 @@ class MainWindow(QWidget):
         try:
             historico.importar_ultimo_disparo()
         except (OSError, KeyError, TypeError) as e:
-            print(f"⚠️ Não foi possível passar o último disparo para o histórico: {e!r}")
+            registrar_erro("Não foi possível passar o último disparo para o histórico", e)
+        historico.carregar()  # se não puder ser lido, o aviso aparece já na abertura
         # grupos marcados (independe de filtro e de aba); restaurados se a opção estiver ligada
         self.ids_selecionados = (set(self.prefs["grupos_selecionados"])
                                  if self.prefs["manter_grupos_selecionados"] else set())
@@ -610,15 +607,19 @@ class MainWindow(QWidget):
 
         print(f"Janela mostrada! Visível: {self.isVisible()}")
 
-        # Carregar informações do usuário
-        QTimer.singleShot(200, self.carregar_info_usuario)
+        # Carregar grupos (as informações do usuário vêm quando a conexão é confirmada)
+        QTimer.singleShot(500, self.carregar_grupos_se_faltam)
 
-        # Carregar grupos
-        QTimer.singleShot(500, self.carregar_grupos_inicial)
-
-        # Procurar versão nova no GitHub (em segundo plano; sem internet, não avisa nada)
+        # Procurar versão nova no GitHub (assim que houver internet; ver ao_mudar_conexao)
         self._atualizacao.connect(self.ao_encontrar_atualizacao)
-        atualizacao.verificar_em_segundo_plano(self._atualizacao.emit)
+        self._atualizacao_verificada = False
+
+        # Acompanhar a conexão enquanto o app estiver aberto
+        self._conexao.connect(self.ao_mudar_conexao)
+        self._sessao_encerrada.connect(self.ao_perder_sessao)
+        self.iniciar_monitor()
+
+        QTimer.singleShot(600, self.mostrar_avisos_iniciais)
 
         print("=" * 60)
         print("MainWindow.__init__ FINALIZADO")
@@ -746,6 +747,10 @@ class MainWindow(QWidget):
         self.botao_agendamentos.clicked.connect(self.abrir_agendamentos)
         layout.addWidget(self.botao_agendamentos)
 
+        self.label_conexao = QLabel()
+        self.mostrar_estado_conexao(conexao.CONECTANDO)
+        layout.addWidget(self.label_conexao)
+
         # Botão de logout
         self.botao_logout = QPushButton("🚪 Sair")
         self.botao_logout.setProperty("tipo", "perigo")
@@ -753,6 +758,88 @@ class MainWindow(QWidget):
         layout.addWidget(self.botao_logout)
 
         return widget
+
+    # =============================================================================
+    # CONEXÃO
+    # =============================================================================
+
+    ESTADOS_CONEXAO = {  # estado: (texto, cor do texto, fundo, explicação)
+        conexao.CONECTADO: ("Conectado", estilo.SUCESSO_TEXTO, estilo.SUCESSO_FUNDO,
+                            "O app está conectado ao Telegram"),
+        conexao.CONECTANDO: ("Conectando...", estilo.ATENCAO_TEXTO, estilo.ATENCAO_FUNDO,
+                             "Conectando ao Telegram"),
+        conexao.SEM_INTERNET: ("Sem internet", estilo.VERMELHO_TEXTO, estilo.VERMELHO_FUNDO,
+                               "Confira o Wi-Fi ou o cabo de rede. O app reconecta sozinho."),
+        conexao.SEM_TELEGRAM: ("Sem acesso ao Telegram", estilo.VERMELHO_TEXTO, estilo.VERMELHO_FUNDO,
+                               "Há internet, mas o Telegram não responde. Ele pode estar fora do ar ou "
+                               "bloqueado nesta rede. O app reconecta sozinho."),
+    }
+
+    def iniciar_monitor(self):
+        if not self.telegram_client or not self.loop:
+            return
+        self.telegram_client.monitor = conexao.MonitorConexao(self.telegram_client, self._conexao.emit)
+        self.telegram_client.monitor.iniciar(self.loop)
+
+    def mostrar_estado_conexao(self, estado):
+        texto, cor, fundo, explicacao = self.ESTADOS_CONEXAO[estado]
+        self.label_conexao.setText(f"● {texto}")
+        self.label_conexao.setToolTip(explicacao)
+        self.label_conexao.setStyleSheet(
+            f"color: {cor}; background-color: {fundo}; border-radius: 12px; padding: 6px 12px; "
+            "font-weight: bold;")
+
+    def ao_mudar_conexao(self, estado):
+        """Atualiza o indicador e, quando a conexão volta, refaz o que ficou faltando"""
+        self.mostrar_estado_conexao(estado)
+        self.adicionar_log(f"Conexão: {self.ESTADOS_CONEXAO[estado][0]}")
+        ocupado = self._em_andamento(self.thread_disparo, self.thread_historico)
+
+        if estado in (conexao.SEM_INTERNET, conexao.SEM_TELEGRAM):
+            if self._em_andamento(self.thread_disparo):
+                self.label_progresso.setText(
+                    "📡 Sem conexão. O envio está parado e continua sozinho quando ela voltar; "
+                    "mantenha o app aberto.")
+            elif ocupado:
+                self.label_progresso.setText("📡 Sem conexão. Esperando ela voltar...")
+        elif estado == conexao.CONECTADO:
+            if ocupado:
+                self.label_progresso.setText("📡 Conexão restabelecida. Continuando...")
+            self.carregar_grupos_se_faltam()
+            self._buscar_info_usuario()  # também descobre se a sessão foi encerrada
+            if not self._atualizacao_verificada:
+                self._atualizacao_verificada = True
+                atualizacao.verificar_em_segundo_plano(self._atualizacao.emit)
+
+    @staticmethod
+    def _em_andamento(*threads):
+        return any(t is not None and t.isRunning() for t in threads)
+
+    def _avisar_sem_conexao(self):
+        """Se não houver conexão, avisa e retorna True: a ação nem começa"""
+        if not conexao.sem_rede(self.telegram_client):
+            return False
+        QMessageBox.warning(self, "Sem conexão",
+                            conexao.explicar_estado(self.telegram_client.monitor.estado)
+                            + "\n\nTente de novo quando o indicador no alto da tela mostrar \"Conectado\".")
+        return True
+
+    def ao_perder_sessao(self):
+        """A conta foi desconectada pelo Telegram: só um novo login resolve"""
+        if self._sessao_perdida_avisada or self._fechar_sem_confirmar:
+            return
+        self._sessao_perdida_avisada = True
+        if self._confirmar("Sessão encerrada",
+                           "O Telegram encerrou a sessão deste app (isso acontece, por exemplo, ao removê-lo em "
+                           "Configurações > Dispositivos).\n\nÉ preciso entrar de novo para continuar. "
+                           "Ir para a tela de login agora?"):
+            self.fazer_logout(sessao_encerrada=True)
+
+    def mostrar_avisos_iniciais(self):
+        """Problemas encontrados ao ler os dados salvos (histórico, modelos, preferências)"""
+        avisos = erros.retirar_avisos()
+        if avisos:
+            QMessageBox.warning(self, "Dados do app", "\n\n".join(avisos))
 
     # =============================================================================
     # ATUALIZAÇÃO DO APP
@@ -853,7 +940,11 @@ class MainWindow(QWidget):
         try:
             preferencias.salvar(self.prefs)
         except OSError as e:
-            print(f"⚠️ Erro ao salvar preferências: {e}")
+            registrar_erro("Erro ao salvar preferências", e)
+            if not self._erro_preferencias_avisado:  # é salvo a toda hora: avisa uma vez só
+                self._erro_preferencias_avisado = True
+                QMessageBox.warning(self, "Preferências", "Não foi possível salvar o rascunho e a seleção de "
+                                    f"grupos. Eles serão perdidos ao fechar o app.\n\nMotivo: {e}")
 
     # =============================================================================
     # MÉTODOS DE LOGOUT
@@ -861,16 +952,17 @@ class MainWindow(QWidget):
 
     def confirmar_logout(self):
         """Confirma se usuário quer fazer logout"""
-        if any(t is not None and t.isRunning()
-               for t in (self.thread_disparo, self.thread_historico, self.thread_teste,
-                         self.thread_carregamento)):
+        if self._em_andamento(self.thread_disparo, self.thread_historico, self.thread_teste,
+                              self.thread_carregamento):
             QMessageBox.warning(self, "Atenção", "Espere a operação em andamento terminar antes de sair.")
             return
 
         resposta = QMessageBox.question(
             self,
             "Confirmar Logout",
-            "Deseja realmente sair?\n\nVocê precisará fazer login novamente.",
+            "Deseja realmente sair?\n\nVocê precisará fazer login novamente."
+            + ("\n\nVocê está sem conexão: não será possível encerrar a sessão no Telegram agora."
+               if conexao.sem_rede(self.telegram_client) else ""),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
         )
@@ -878,19 +970,36 @@ class MainWindow(QWidget):
         if resposta == QMessageBox.StandardButton.Yes:
             self.fazer_logout()
 
-    def fazer_logout(self):
-        """Encerra a sessão no Telegram, apaga os dados de acesso e volta para a tela de login"""
+    def fazer_logout(self, sessao_encerrada=False):
+        """Encerra a sessão no Telegram (em segundo plano) e depois conclui a saída"""
+        self.salvar_preferencias()
+        self.setEnabled(False)
+        self.botao_logout.setText("⏳ Saindo...")
+        monitor = getattr(self.telegram_client, "monitor", None)
+        sem_rede = conexao.sem_rede(self.telegram_client)
+        if monitor:
+            monitor.parar()  # não pode reconectar no meio da saída
+
+        async def encerrar():
+            if sem_rede:
+                await self.telegram_client.desconectar()
+                return False
+            try:
+                return await asyncio.wait_for(self.telegram_client.encerrar_sessao(), 15)
+            except (OSError, asyncio.TimeoutError):
+                await self.telegram_client.desconectar()  # libera o arquivo da sessão
+                return False
+
+        self.thread_logout = TarefaThread(self.telegram_client, self.loop, encerrar)
+        self.thread_logout.concluida.connect(
+            lambda encerrada, erro: self._concluir_logout(sessao_encerrada or bool(encerrada)))
+        self.thread_logout.start()
+
+    def _concluir_logout(self, encerrada):
+        """Apaga os dados de acesso e volta para a tela de login"""
         from config import SESSION_FILE, SESSION_FILE_ANTIGA, LOGIN_FILE
 
-        self.salvar_preferencias()
-
-        encerrada = False
-        try:
-            encerrada = asyncio.run_coroutine_threadsafe(
-                self.telegram_client.encerrar_sessao(), self.loop).result(timeout=15)
-        except Exception as e:
-            print(f"⚠️ Erro ao encerrar sessão: {e!r}")
-
+        self.setEnabled(True)
         nao_removidos = []
         for caminho in (SESSION_FILE + ".session", SESSION_FILE + ".session-journal",
                         SESSION_FILE_ANTIGA + ".session", LOGIN_FILE):
@@ -917,14 +1026,6 @@ class MainWindow(QWidget):
     # INFO DO USUÁRIO
     # =============================================================================
 
-    def carregar_info_usuario(self):
-        """Carrega informações do usuário logado"""
-        if not self.telegram_client or not self.telegram_client.client:
-            return
-
-        # Agendar para buscar informações do usuário
-        QTimer.singleShot(2000, self._buscar_info_usuario)
-
     def _buscar_info_usuario(self):
         """Busca informações do usuário no Telegram"""
         asyncio.run_coroutine_threadsafe(
@@ -936,11 +1037,13 @@ class MainWindow(QWidget):
         """Busca informações do usuário (async)"""
         try:
             if self.telegram_client and self.telegram_client.client:
-                me = await self.telegram_client.client.get_me()
+                me = await conexao.acompanhar(self.telegram_client, self.telegram_client.client.get_me())
+                if me is None:  # o Telegram não reconhece mais a sessão
+                    self._sessao_encerrada.emit()
 
                 if me:
                     nome = f"{me.first_name or ''} {me.last_name or ''}".strip()
-                    telefone = f"+{me.phone}" if me.phone else ""
+                    telefone = formatar_telefone(me.phone)
                     username = f"@{me.username}" if me.username else ""
 
                     # Priorizar telefone
@@ -953,9 +1056,7 @@ class MainWindow(QWidget):
 
                     self._info_usuario.emit(texto)  # a tela só pode ser alterada na thread principal
         except Exception as e:
-            print(f"⚠️ Erro ao buscar info do usuário: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"⚠️ Erro ao buscar info do usuário: {e!r}")  # tenta de novo quando a conexão voltar
 
     def criar_tab_grupos(self):
         """Cria tab de disparo em grupos"""
@@ -1661,6 +1762,10 @@ class MainWindow(QWidget):
     def criar_tab_logs(self):
         pass  # Não usado
 
+    def carregar_grupos_se_faltam(self):
+        if not self.todos_grupos and not self._em_andamento(self.thread_carregamento):
+            self.carregar_grupos_inicial()
+
     def carregar_grupos_inicial(self):
         """Carrega grupos do Telegram"""
         print("=" * 60)
@@ -1671,15 +1776,13 @@ class MainWindow(QWidget):
 
         self.label_contagem.setText("⏳ Carregando grupos...")
         self.botao_recarregar.setEnabled(False)
-        if not self.check_manter_grupos.isChecked():
-            self.ids_selecionados.clear()  # com "lembrar" ligado, a seleção sobrevive ao recarregar
         self.lista_grupos.clear()
 
         self.adicionar_log("Carregando grupos do Telegram...")
 
         print("Criando CarregarGruposThread...")
         # Usar thread normal
-        self.thread_carregamento = CarregarGruposThread(self.telegram_client)
+        self.thread_carregamento = CarregarGruposThread(self.telegram_client, self.loop)
         self.thread_carregamento.concluido.connect(self.ao_carregar_grupos)
         self.thread_carregamento.erro.connect(self.ao_erro_carregar_grupos)
 
@@ -1690,6 +1793,8 @@ class MainWindow(QWidget):
 
     def ao_carregar_grupos(self, grupos):
         """Callback quando grupos são carregados"""
+        if self.todos_grupos and not self.check_manter_grupos.isChecked():
+            self.ids_selecionados.clear()  # com "lembrar" ligado, a seleção sobrevive ao recarregar
         self.todos_grupos = grupos
         self.botao_recarregar.setEnabled(True)
 
@@ -1716,11 +1821,17 @@ class MainWindow(QWidget):
 
     def ao_erro_carregar_grupos(self, erro):
         """Callback quando há erro ao carregar"""
-        self.label_contagem.setText(f"❌ Erro ao carregar grupos")
         self.botao_recarregar.setEnabled(True)
-
-        QMessageBox.critical(self, "Erro", f"Erro ao carregar grupos:\n{erro}")
         self.adicionar_log(f"❌ Erro ao carregar grupos: {erro}")
+        if self.todos_grupos:
+            self.aplicar_filtros()  # mantém a lista que já estava na tela
+        elif conexao.sem_rede(self.telegram_client):
+            self.label_contagem.setText("📡 Sem conexão. Os grupos serão carregados quando ela voltar.")
+            return
+        else:
+            self.label_contagem.setText("❌ Os grupos não foram carregados. Clique em Recarregar.")
+        QMessageBox.warning(self, "Grupos", f"Não foi possível carregar os grupos: {erro}.\n\n"
+                                            "Clique em Recarregar para tentar de novo.")
 
     ABA_TODOS = 0
     ABA_MARCADOS = 1
@@ -2296,6 +2407,8 @@ class MainWindow(QWidget):
         if not selecionados:
             QMessageBox.warning(self, "Atenção", "Selecione pelo menos um grupo")
             return
+        if self._avisar_sem_conexao():
+            return
 
         mensagem = self.text_mensagem.toPlainText().strip()
         if not mensagem and not self.anexos:
@@ -2463,7 +2576,7 @@ Resumo:
         """Repete a mesma mensagem só nos grupos que falharam (e só nas datas que faltaram)"""
         falhas = self.falhas_ultimo
         params = self._params_ultimo_disparo
-        if not falhas or not params:
+        if not falhas or not params or self._avisar_sem_conexao():
             return
 
         agendado = params["schedule_dates"] is not None
@@ -2610,6 +2723,8 @@ Resumo:
         if not mensagem_template and not self.anexos:
             QMessageBox.warning(self, "Atenção", "Digite uma mensagem ou anexe um arquivo para testar")
             return
+        if self._avisar_sem_conexao():
+            return
 
         if not self.telegram_client or not self.telegram_client.client:
             QMessageBox.warning(self, "Atenção", "Não há conexão com o Telegram.")
@@ -2696,6 +2811,8 @@ Resumo:
         "ao_concluir" recebe os ids dos grupos concluídos e grava o resultado no histórico."""
         if not self.telegram_client or not self.telegram_client.client:
             QMessageBox.warning(self, "Atenção", "Não há conexão com o Telegram.")
+            return
+        if self._avisar_sem_conexao():
             return
 
         def progresso(atual, total):
@@ -2890,7 +3007,7 @@ Resumo:
                 [d.astimezone().replace(tzinfo=None).isoformat() for d in thread.schedule_dates if d],
                 grupos, cancelado)
         except OSError as e:
-            print(f"⚠️ Erro ao salvar histórico: {e}")
+            registrar_erro("Erro ao salvar histórico", e)
             QMessageBox.warning(self, "Histórico", f"Não foi possível gravar o disparo no histórico:\n{e}")
 
     def abrir_historico(self):
@@ -2906,6 +3023,8 @@ Resumo:
         if not self.todos_grupos:
             QMessageBox.information(self, "Agendamentos", "Espere a lista de grupos carregar e tente de novo.")
             return
+        if self._avisar_sem_conexao():
+            return
         conhecidos = historico.grupos_com_agendamento()
         ultimo = preferencias.carregar_ultimo_disparo()  # da versão 2.0, anterior ao histórico
         if ultimo and ultimo.get("agendado"):
@@ -2919,7 +3038,9 @@ Resumo:
         try:
             historico.anotar_cancelamentos(ids_por_grupo)
         except OSError as e:
-            print(f"⚠️ Erro ao atualizar o histórico após cancelamento: {e}")
+            registrar_erro("Erro ao atualizar o histórico após cancelamento", e)
+            QMessageBox.warning(self, "Histórico", "Os envios foram cancelados no Telegram, mas o histórico não "
+                                                   f"pôde ser atualizado:\n{e}")
 
     def adicionar_log(self, mensagem):
         """Adiciona mensagem ao log"""

@@ -1,5 +1,6 @@
-- Anexe PDF, Word, planilhas e outros arquivos, além de imagens.
-- O app avisa quando um grupo já recebeu a mesma mensagem nos últimos 2 dias ou já está com ela agendada.
-- No Histórico, use um disparo de novo, edite ou apague qualquer um (não só o último) e veja quem visualizou.
-- Os modelos guardam também os anexos.
-- A confirmação de envio mostra os grupos de Redação e Português.
+- Um indicador ao lado do botão Sair mostra se o app está conectado.
+- Se a internet cair durante um disparo, o envio espera e continua sozinho quando ela voltar.
+- O app reconecta sozinho, sem precisar ser reaberto.
+- Os erros aparecem na tela, com o motivo em português, em vez de o app travar ou fechar sem explicação.
+- Sem internet, a tela de entrada avisa e continua tentando, em vez de pedir o login de novo.
+- O telefone aparece formatado: +55 (00) 00000-0000.

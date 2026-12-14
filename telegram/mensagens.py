@@ -11,6 +11,7 @@ do Telegram quando há anexos:
 """
 import asyncio
 import os
+import sqlite3
 from datetime import datetime, timedelta
 
 from telethon import errors, functions
@@ -117,6 +118,10 @@ class MensagemNaoEncontrada(Exception):
     pass
 
 
+# A conta saiu deste app (encerrada em "Dispositivos", por exemplo): nada mais funciona sem novo login
+SESSAO_ENCERRADA = (errors.UnauthorizedError, errors.AuthKeyDuplicatedError, errors.AuthKeyNotFound)
+
+
 def explicar_erro(erro):
     """Motivo, em português, dos erros mais comuns"""
     conhecidos = (
@@ -128,10 +133,32 @@ def explicar_erro(erro):
         (errors.ChannelPrivateError, "você não participa mais do grupo"),
         (errors.UserNotParticipantError, "você não participa mais do grupo"),
         (errors.MessageIdInvalidError, "mensagem não encontrada (pode ter sido apagada)"),
+        (errors.UserBannedInChannelError, "o Telegram limitou esta conta em grupos; tente mais tarde"),
+        (errors.ChatAdminRequiredError, "só administradores podem fazer isso no grupo"),
+        (errors.ChatRestrictedError, "o grupo está restrito pelo Telegram"),
+        (errors.ChatSendMediaForbiddenError, "o grupo não permite enviar arquivos"),
+        (errors.SlowModeWaitError, "o grupo está no modo lento; tente mais tarde"),
+        (errors.MediaCaptionTooLongError, "texto longo demais para acompanhar um anexo"),
+        (errors.MessageTooLongError, "mensagem longa demais"),
+        (errors.ScheduleTooMuchError, "o grupo já tem 100 mensagens agendadas, o máximo do Telegram"),
+        (errors.ScheduleDateTooLateError, "data de agendamento distante demais"),
+        ((errors.PhotoInvalidDimensionsError, errors.ImageProcessFailedError),
+         "o Telegram não aceitou a imagem; tente salvá-la de novo em outro formato"),
+        (SESSAO_ENCERRADA, "sua sessão foi encerrada no Telegram; clique em Sair e entre de novo"),
+        ((errors.ServerError, errors.TimedOutError), "o Telegram está com problemas; tente mais tarde"),
+        (FileNotFoundError, "arquivo não encontrado (pode ter sido movido ou apagado)"),
+        (PermissionError, "sem permissão para abrir o arquivo (ele pode estar aberto em outro programa)"),
+        (TimeoutError, "o Telegram demorou a responder"),
+        (ConnectionError, "sem conexão com a internet"),
+        (sqlite3.OperationalError, "os dados do app estão em uso; feche outras janelas do app"),
     )
+    if isinstance(erro, errors.FloodWaitError):
+        return f"o Telegram pediu para esperar {-(-erro.seconds // 60)} min"
     for tipo, texto in conhecidos:
         if isinstance(erro, tipo):
             return texto
+    if isinstance(erro, errors.RPCError):
+        return f"erro do Telegram: {erro}"
     return str(erro) or type(erro).__name__
 
 

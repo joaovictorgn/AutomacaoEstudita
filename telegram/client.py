@@ -5,6 +5,9 @@ from telethon import TelegramClient
 from telethon import errors
 from telethon.errors import SessionPasswordNeededError
 from config import SESSION_FILE
+from telegram import conexao
+from telegram.mensagens import explicar_erro
+from utils import erros
 
 
 # Erros comuns do login, em português: (tipo do erro, mensagem)
@@ -14,6 +17,10 @@ ERROS_LOGIN = (
     (errors.PasswordHashInvalidError, "Senha incorreta. Tente de novo."),
     (errors.PhoneNumberInvalidError, "Telefone inválido. Use o formato +5511999999999."),
     (errors.ApiIdInvalidError, "API ID ou API Hash incorretos."),
+    (errors.PhoneNumberBannedError, "Este telefone foi bloqueado pelo Telegram."),
+    (errors.PhoneNumberFloodError, "Muitas tentativas com este telefone. Espere algumas horas."),
+    (errors.PhonePasswordFloodError, "Muitas tentativas de senha. Espere algumas horas."),
+    (TimeoutError, "O Telegram demorou a responder. Tente de novo."),
     (ConnectionError, "Sem conexão com o Telegram. Verifique a internet."),
 )
 
@@ -23,10 +30,13 @@ def traduzir_erro(erro):
     if isinstance(erro, errors.FloodWaitError):
         minutos = -(-erro.seconds // 60)
         return f"Muitas tentativas. O Telegram pediu para esperar {minutos} min."
+    if isinstance(erro, conexao.SemConexao):
+        return str(erro)  # já diz se o problema é a internet ou o Telegram
     for tipo, texto in ERROS_LOGIN:
         if isinstance(erro, tipo):
             return texto
-    return f"Erro: {str(erro) or type(erro).__name__}"
+    erros.registrar("Erro no login", erro)
+    return f"Erro: {explicar_erro(erro)}"
 
 
 class TelegramClientManager:
@@ -37,6 +47,7 @@ class TelegramClientManager:
         self.telefone_atual = None
         self.api_id = None
         self.api_hash = None
+        self.monitor = None  # MonitorConexao, criado pela janela principal
         
     async def conectar(self, api_id, api_hash):
         """Conecta ao Telegram"""
@@ -50,7 +61,10 @@ class TelegramClientManager:
         self.api_id, self.api_hash = novas
 
         if not self.client:
-            self.client = TelegramClient(SESSION_FILE, self.api_id, self.api_hash)
+            # Sem limite de tentativas: com o padrão (5), uma queda de poucos segundos deixava o
+            # cliente desconectado até o app ser reaberto
+            self.client = TelegramClient(SESSION_FILE, self.api_id, self.api_hash,
+                                         connection_retries=None)
         if not self.client.is_connected():
             await self.client.connect()
         print("[TelegramClient] Cliente conectado!")
@@ -109,9 +123,7 @@ class TelegramClientManager:
             print(f"[TelegramClient] 2FA necessário")
             return False, True, "Conta com 2FA — digite a senha"
         except Exception as e:
-            print(f"[TelegramClient] Erro ao fazer login: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"[TelegramClient] Erro ao fazer login: {e!r}")
             return False, False, traduzir_erro(e)
             
     async def fazer_login_2fa(self, senha):
@@ -130,9 +142,7 @@ class TelegramClientManager:
             print(f"[TelegramClient] Login 2FA realizado com sucesso!")
             return True, "Login realizado com sucesso 🎉"
         except Exception as e:
-            print(f"[TelegramClient] Erro no login 2FA: {e}")
-            import traceback
-            traceback.print_exc()
+            print(f"[TelegramClient] Erro no login 2FA: {e!r}")
             return False, traduzir_erro(e)
             
     async def enviar_mensagem(self, destinatario, mensagem):

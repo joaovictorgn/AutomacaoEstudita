@@ -6,8 +6,8 @@ import os
 import shutil
 import sys
 
-# Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.2 = tag v3.2)
-VERSAO = "3.2"
+# Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.3 = tag v3.3)
+VERSAO = "3.3"
 REPOSITORIO = "joaovictorgn/AutomacaoEstudita"  # onde o app procura atualizações
 
 # Arquivos do usuário (login, sessão, preferências, modelos, último disparo)
