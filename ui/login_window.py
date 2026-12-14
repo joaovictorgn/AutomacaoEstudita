@@ -1,0 +1,588 @@
+"""
+Janela de login do Telegram
+"""
+from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, 
+                              QLineEdit, QStackedLayout, QGraphicsOpacityEffect)
+from PyQt6.QtGui import QFont
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QPropertyAnimation
+import asyncio
+import threading
+import os
+
+from config import WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_TITLE, TRANSITION_DURATION, LOGIN_FILE, SESSION_FILE
+from utils.icone import identificar_janela
+from utils.login_manager import LoginManager
+from telegram.client import TelegramClientManager, traduzir_erro
+
+
+class LoginWindow(QWidget):
+    """Janela de autenticação no Telegram"""
+    
+    login_sucesso = pyqtSignal()
+    # Funções que mexem na tela, pedidas pela thread do Telegram. Um QTimer criado naquela
+    # thread nunca dispara, então tudo passa por este sinal, que roda na thread da interface
+    _na_interface = pyqtSignal(object)
+    
+    def __init__(self):
+        super().__init__()
+        # 1. Impede redimensionamento e remove o botão de Maximizar
+        self.setWindowFlags(Qt.WindowType.Window | 
+                            Qt.WindowType.CustomizeWindowHint | 
+                            Qt.WindowType.WindowTitleHint | 
+                            Qt.WindowType.WindowCloseButtonHint | 
+                            Qt.WindowType.WindowMinimizeButtonHint)
+        
+        # 2. Trava o tamanho da janela (ela não poderá ser esticada)
+        self.setFixedSize(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.telegram_client = TelegramClientManager()
+        self._na_interface.connect(self._executar_na_interface)
+        
+        # Criar loop que roda para sempre
+        self.loop = asyncio.new_event_loop()
+        
+        def run_loop_forever():
+            asyncio.set_event_loop(self.loop)
+            self.loop.run_forever()
+        
+        self.loop_thread = threading.Thread(target=run_loop_forever, daemon=True)
+        self.loop_thread.start()
+        
+        self.init_ui()
+        identificar_janela(self)
+        self.aplicar_fontes()
+        self.carregar_dados_salvos()
+        
+        # NOVO: Carregar telefone salvo após criar a UI
+        QTimer.singleShot(300, self.carregar_telefone_salvo)
+        
+    def init_ui(self):
+        """Inicializa interface"""
+        self.resize(WINDOW_WIDTH, WINDOW_HEIGHT)
+        self.setWindowTitle(WINDOW_TITLE)
+        
+        self.stack = QStackedLayout()
+        self.criar_tela_config()
+        self.criar_tela_codigo()
+        self.criar_tela_2fa()
+        self.criar_tela_entrando()
+
+        # Com uma sessão salva, tenta entrar direto; o formulário só aparece se não der certo
+        self._entrada_direta = os.path.exists(SESSION_FILE + ".session")
+        if self._entrada_direta:
+            self.stack.setCurrentIndex(self.TELA_ENTRANDO)
+        
+        layout_principal = QVBoxLayout()
+        layout_principal.addLayout(self.stack)
+        self.setLayout(layout_principal)
+        
+    def criar_tela_config(self):
+        """Tela inicial"""
+        tela = QWidget()
+        layout = QVBoxLayout(tela)
+        
+        # Criar container centralizado com largura fixa
+        container = QWidget()
+        container.setMaximumWidth(400)  # Largura máxima dos campos
+        layout_container = QVBoxLayout(container)
+        layout_container.setSpacing(10)
+        
+        self.titulo = QLabel("Login")
+        
+        self.label_status = QLabel("Insira seu API ID:")
+        
+        self.input_api_id = QLineEdit()
+        self.input_api_id.setPlaceholderText("Seu API ID")
+        self.input_api_id.setFixedHeight(40)  # Altura fixa
+        
+        self.label_hash = QLabel("Insira seu API Hash:")
+        
+        self.input_api_hash = QLineEdit()
+        self.input_api_hash.setPlaceholderText("Seu API Hash")
+        self.input_api_hash.setFixedHeight(40)
+        
+        self.label_telefone = QLabel("Telefone (+55...):")
+        
+        self.input_telefone = QLineEdit()
+        self.input_telefone.setPlaceholderText("+5511999999999")
+        self.input_telefone.setFixedHeight(40)
+        
+        self.botao_enviar_codigo = QPushButton("Login")
+        self.botao_enviar_codigo.setFixedHeight(45)
+        self.botao_enviar_codigo.setFixedWidth(200)
+        self.botao_enviar_codigo.clicked.connect(self.iniciar_login)
+        
+        # Adicionar widgets ao container
+        layout_container.addWidget(self.titulo, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout_container.addSpacing(20)
+        layout_container.addWidget(self.label_status, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout_container.addWidget(self.input_api_id)
+        layout_container.addSpacing(10)
+        layout_container.addWidget(self.label_hash, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout_container.addWidget(self.input_api_hash)
+        layout_container.addSpacing(10)
+        layout_container.addWidget(self.label_telefone, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout_container.addWidget(self.input_telefone)
+        layout_container.addSpacing(20)
+        layout_container.addWidget(self.botao_enviar_codigo, alignment=Qt.AlignmentFlag.AlignCenter)
+        
+        # Adicionar container centralizado ao layout principal
+        layout.addStretch()
+        layout.addWidget(container, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
+        
+        self.stack.addWidget(tela)
+        
+    def criar_tela_codigo(self):
+        """Tela de código"""
+        tela = QWidget()
+        layout = QVBoxLayout(tela)
+        
+        # Container centralizado
+        container = QWidget()
+        container.setMaximumWidth(400)
+        layout_container = QVBoxLayout(container)
+        layout_container.setSpacing(15)
+        
+        label = QLabel("Digite o código enviado")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.input_codigo = QLineEdit()
+        self.input_codigo.setPlaceholderText("12345")
+        self.input_codigo.setFixedHeight(40)
+        self.input_codigo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.botao_confirmar_codigo = QPushButton("Confirmar código")
+        self.botao_confirmar_codigo.setFixedHeight(45)
+        self.botao_confirmar_codigo.setFixedWidth(200)
+        self.botao_confirmar_codigo.clicked.connect(self.confirmar_codigo)
+        
+        layout_container.addWidget(label)
+        layout_container.addWidget(self.input_codigo)
+        self.label_status_codigo = self._criar_label_status()
+        layout_container.addWidget(self.label_status_codigo)
+        layout_container.addWidget(self.botao_confirmar_codigo, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.botao_voltar = QPushButton("Voltar")
+        self.botao_voltar.setFixedWidth(200)
+        self.botao_voltar.setToolTip("Corrigir o telefone ou pedir um novo código")
+        self.botao_voltar.clicked.connect(self._voltar_para_inicio)
+        layout_container.addWidget(self.botao_voltar, alignment=Qt.AlignmentFlag.AlignCenter)
+        
+        layout.addStretch()
+        layout.addWidget(container, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
+        
+        self.stack.addWidget(tela)
+        
+    def criar_tela_2fa(self):
+        """Tela 2FA"""
+        tela = QWidget()
+        layout = QVBoxLayout(tela)
+        
+        # Container centralizado
+        container = QWidget()
+        container.setMaximumWidth(400)
+        layout_container = QVBoxLayout(container)
+        layout_container.setSpacing(15)
+        
+        label = QLabel("Senha 2FA")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        
+        self.input_senha = QLineEdit()
+        self.input_senha.setEchoMode(QLineEdit.EchoMode.Password)
+        self.input_senha.setPlaceholderText("Sua senha 2FA")
+        self.input_senha.setFixedHeight(40)
+        
+        self.botao_confirmar_senha = QPushButton("Confirmar senha")
+        self.botao_confirmar_senha.setFixedHeight(45)
+        self.botao_confirmar_senha.setFixedWidth(200)
+        self.botao_confirmar_senha.clicked.connect(self.confirmar_senha)
+        
+        layout_container.addWidget(label)
+        layout_container.addWidget(self.input_senha)
+        self.label_status_senha = self._criar_label_status()
+        layout_container.addWidget(self.label_status_senha)
+        layout_container.addWidget(self.botao_confirmar_senha, alignment=Qt.AlignmentFlag.AlignCenter)
+        
+        layout.addStretch()
+        layout.addWidget(container, alignment=Qt.AlignmentFlag.AlignCenter)
+        layout.addStretch()
+        
+        self.stack.addWidget(tela)
+        
+    TELA_LOGIN = 0
+    TELA_ENTRANDO = 3
+    LIMITE_ENTRADA_DIRETA = 20  # segundos
+
+    def criar_tela_entrando(self):
+        """Aviso mostrado enquanto o app entra com a sessão salva"""
+        tela = QWidget()
+        layout = QVBoxLayout(tela)
+        label = QLabel("Entrando na sua conta...")
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(label)
+        self.stack.addWidget(tela)
+
+    async def _entrar_direto_async(self, api_id, api_hash):
+        """Entra com a sessão salva. Nunca pede código: se ela não valer mais, mostra o formulário."""
+        aviso = "Insira seu API ID:"
+        try:
+            await asyncio.wait_for(self.telegram_client.conectar(api_id, api_hash),
+                                   self.LIMITE_ENTRADA_DIRETA)
+            if await asyncio.wait_for(self.telegram_client.esta_autorizado(), self.LIMITE_ENTRADA_DIRETA):
+                self.login_sucesso.emit()
+                return
+        except Exception as e:
+            print(f"Não foi possível entrar direto: {e!r}")
+            aviso = ("O Telegram demorou a responder. Tente de novo."
+                     if isinstance(e, asyncio.TimeoutError) else traduzir_erro(e))
+        self._atualizar_label_status(aviso)
+        self._na_interface.emit(lambda: self.stack.setCurrentIndex(self.TELA_LOGIN))
+
+    @staticmethod
+    def _criar_label_status():
+        """Linha de aviso (erros e andamento) das telas de código e de senha"""
+        label = QLabel("")
+        label.setWordWrap(True)
+        label.setMinimumHeight(40)
+        label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        return label
+
+    def _executar_na_interface(self, funcao):
+        funcao()
+
+    def _voltar_para_inicio(self):
+        self.input_codigo.clear()
+        self._set_label_text("Insira seu API ID:")
+        self.trocar_tela_animada(0)
+
+    def aplicar_fontes(self):
+        """Aplica fontes"""
+        fonte_normal = QFont()
+        fonte_normal.setPointSize(14)
+        fonte_titulo = QFont()
+        fonte_titulo.setPointSize(30)
+        
+        self.setFont(fonte_normal)
+        if hasattr(self, 'titulo'):
+            self.titulo.setFont(fonte_titulo)
+    
+    # =========================================================================
+    # NOVOS MÉTODOS PARA SALVAR/CARREGAR DADOS COMPLETOS
+    # =========================================================================
+    
+    def salvar_dados_login(self, api_id, api_hash, telefone):
+        """Salva API ID, API Hash e telefone no arquivo login.txt"""
+        try:
+            # Criar diretório se não existir
+            os.makedirs(os.path.dirname(LOGIN_FILE), exist_ok=True)
+            
+            # Escrever no formato especificado
+            with open(LOGIN_FILE, 'w', encoding='utf-8') as f:
+                f.write(f"api_id = {api_id}\n")
+                f.write(f"api_hash = {api_hash}\n")
+                f.write(f"phone = {telefone}\n")
+            
+            print(f"✓ Dados salvos em {LOGIN_FILE}")
+            return True
+        except Exception as e:
+            print(f"✗ Erro ao salvar dados: {e}")
+            return False
+    
+    def carregar_dados_login(self):
+        """Carrega API ID, API Hash e telefone do arquivo login.txt"""
+        try:
+            if not os.path.exists(LOGIN_FILE):
+                print(f"Arquivo {LOGIN_FILE} não existe ainda")
+                return None, None, None
+            
+            api_id = None
+            api_hash = None
+            telefone = None
+            
+            with open(LOGIN_FILE, 'r', encoding='utf-8') as f:
+                for linha in f:
+                    linha = linha.strip()
+                    if linha.startswith('api_id ='):
+                        api_id = linha.split('=', 1)[1].strip()
+                    elif linha.startswith('api_hash ='):
+                        api_hash = linha.split('=', 1)[1].strip()
+                    elif linha.startswith('phone ='):
+                        telefone = linha.split('=', 1)[1].strip()
+            
+            print("✓ Dados de login carregados")
+            return api_id, api_hash, telefone
+            
+        except Exception as e:
+            print(f"✗ Erro ao carregar dados: {e}")
+            return None, None, None
+    
+    def carregar_telefone_salvo(self):
+        """Carrega todos os dados salvos e preenche os campos"""
+        api_id, api_hash, telefone = self.carregar_dados_login()
+        
+        campos_preenchidos = []
+        
+        if api_id:
+            self.input_api_id.setText(api_id)
+            campos_preenchidos.append("API ID")
+        
+        if api_hash:
+            self.input_api_hash.setText(api_hash)
+            campos_preenchidos.append("API Hash")
+        
+        if telefone:
+            self.input_telefone.setText(telefone)
+            campos_preenchidos.append("Telefone")
+
+        if self._entrada_direta:
+            if api_id and api_id.isdigit() and api_hash:
+                asyncio.run_coroutine_threadsafe(self._entrar_direto_async(api_id, api_hash), self.loop)
+                return
+            self.stack.setCurrentIndex(self.TELA_LOGIN)
+
+        if campos_preenchidos:
+            campos_texto = ", ".join(campos_preenchidos)
+            print(f"✓ Campos carregados: {campos_texto}")
+            
+            # Adicionar feedback visual
+            self.label_status.setText(f"✓ {campos_texto} carregado(s)")
+            self.label_status.setStyleSheet("color: #28a745;")
+            
+            # Resetar cor depois de 2 segundos
+            QTimer.singleShot(2000, lambda: self.label_status.setStyleSheet(""))
+            QTimer.singleShot(2000, lambda: self.label_status.setText("Insira seu API ID:"))
+    
+    # =========================================================================
+            
+    def carregar_dados_salvos(self):
+        """Carrega credenciais salvas (REMOVIDO - agora usa carregar_telefone_salvo)"""
+        # Este método não é mais necessário, pois carregar_telefone_salvo
+        # já carrega API ID, API Hash e Telefone
+        pass
+            
+    def iniciar_login(self):
+        """Inicia login"""
+        print("=" * 60)
+        print("iniciar_login() CHAMADO!")
+        print("=" * 60)
+        
+        api_id = self.input_api_id.text().strip()
+        api_hash = self.input_api_hash.text().strip()
+        
+        # Validar campos
+        if not api_id or not api_hash:
+            self.label_status.setText("Preencha API ID e API Hash")
+            return
+
+        if not api_id.isdigit():
+            self.label_status.setText("O API ID deve ter só números")
+            return
+
+        telefone = self.input_telefone.text().strip()
+        
+        if not telefone:
+            self.label_status.setText("Digite o telefone")
+            print("ERRO: Telefone vazio, abortando")
+            return
+        
+        # NOVO: Salvar todos os dados (API ID, API Hash e Telefone)
+        self.salvar_dados_login(api_id, api_hash, telefone)
+        
+        print("Desabilitando botão...")
+        self.botao_enviar_codigo.setEnabled(False)
+        self.label_status.setText("Enviando...")
+        
+        print("Agendando corotina no loop...")
+        try:
+            future = asyncio.run_coroutine_threadsafe(
+                self._enviar_codigo_async(api_id, api_hash, telefone),
+                self.loop
+            )
+            print(f"Future criado: {future}")
+            
+            def done_callback(f):
+                print("Callback done_callback chamado!")
+                self._na_interface.emit(lambda: self.botao_enviar_codigo.setEnabled(True))
+            
+            future.add_done_callback(done_callback)
+            print("Callback adicionado ao future")
+        except Exception as e:
+            print(f"ERRO ao criar future: {e}")
+            import traceback
+            traceback.print_exc()
+        
+        print("=" * 60)
+        
+    async def _enviar_codigo_async(self, api_id, api_hash, telefone):
+        """Envia código"""
+        print("=" * 80)
+        print("_enviar_codigo_async() INICIADO!")
+        print("=" * 80)
+        try:
+            await self.telegram_client.conectar(int(api_id), api_hash)
+            print("[1/4] ✓ Cliente conectado!")
+            
+            print("[2/4] Verificando autorização...")
+            autorizado = await self.telegram_client.esta_autorizado()
+            print(f"[2/4] Status de autorização: {autorizado}")
+            
+            if autorizado:
+                print("[2/4] ✓ Já está autorizado!")
+                print("Emitindo sinal login_sucesso...")
+                self.login_sucesso.emit()
+                print("Sinal emitido!")
+                self._atualizar_label_status("Já logado ✅")
+                return
+            
+            resultado = await self.telegram_client.enviar_codigo(telefone)
+            print(f"[3/4] ✓ Código enviado! Resultado: {resultado}")
+            
+            print("[4/4] Atualizando UI...")
+            self._atualizar_label_status("Código enviado para o seu Telegram")
+            self._na_interface.emit(self._ir_para_tela_codigo)
+            print("[4/4] Troca de tela agendada")
+            
+            print("=" * 80)
+            print("_enviar_codigo_async() CONCLUÍDO COM SUCESSO!")
+            print("=" * 80)
+        except Exception as e:
+            print("=" * 80)
+            print(f"ERRO CRÍTICO em _enviar_codigo_async: {e}")
+            print("=" * 80)
+            import traceback
+            traceback.print_exc()
+            self._atualizar_label_status(traduzir_erro(e))
+    
+    def _atualizar_label_status(self, mensagem):
+        """Atualiza o label de status (thread-safe)"""
+        self._na_interface.emit(lambda: self._set_label_text(mensagem))
+    
+    def _set_label_text(self, texto):
+        """Define o texto do aviso (nas três telas, pois só uma fica visível)"""
+        for label in (self.label_status, self.label_status_codigo, self.label_status_senha):
+            label.setText(texto)
+        print(f"Label status atualizado para: {texto}")
+    
+    def _ir_para_tela_codigo(self):
+        """Muda para tela de código"""
+        print("Trocando para tela de código (índice 1)")
+        self.trocar_tela_animada(1)
+        print("Troca de tela solicitada")
+            
+    def confirmar_codigo(self):
+        """Confirma código"""
+        codigo = self.input_codigo.text().strip()
+        if not codigo:
+            return
+        
+        self.botao_confirmar_codigo.setEnabled(False)
+        asyncio.run_coroutine_threadsafe(self._confirmar_codigo_async(codigo), self.loop)
+        
+    async def _confirmar_codigo_async(self, codigo):
+        """Confirma código async"""
+        try:
+            sucesso, requer_2fa, msg = await self.telegram_client.fazer_login(codigo)
+            print(f"Resultado fazer_login: sucesso={sucesso}, requer_2fa={requer_2fa}, msg={msg}")
+            
+            if sucesso:
+                print("Login bem-sucedido! Emitindo sinal...")
+                self.login_sucesso.emit()
+                print("Sinal emitido!")
+                self._atualizar_label_status(msg)
+            elif requer_2fa:
+                print("2FA necessário! Mudando para tela de senha...")
+                self._atualizar_label_status(msg)
+                self._na_interface.emit(self._ir_para_tela_2fa)
+            else:
+                print(f"Erro no login: {msg}")
+                self._atualizar_label_status(msg)
+        except Exception as e:
+            print(f"ERRO em _confirmar_codigo_async: {e}")
+            import traceback
+            traceback.print_exc()
+            self._atualizar_label_status(traduzir_erro(e))
+        finally:
+            self._na_interface.emit(lambda: self.botao_confirmar_codigo.setEnabled(True))
+    
+    def _ir_para_tela_2fa(self):
+        """Muda para tela de 2FA"""
+        print("Trocando para tela de 2FA (índice 2)")
+        self.trocar_tela_animada(2)
+            
+    def confirmar_senha(self):
+        """Confirma senha"""
+        senha = self.input_senha.text().strip()
+        if not senha:
+            return
+        
+        self.botao_confirmar_senha.setEnabled(False)
+        asyncio.run_coroutine_threadsafe(self._confirmar_senha_async(senha), self.loop)
+        
+    async def _confirmar_senha_async(self, senha):
+        """Confirma senha async"""
+        print(f"_confirmar_senha_async iniciado")
+        try:
+            sucesso, msg = await self.telegram_client.fazer_login_2fa(senha)
+            print(f"Resultado fazer_login_2fa: sucesso={sucesso}, msg={msg}")
+            
+            if sucesso:
+                print("Login 2FA bem-sucedido! Emitindo sinal...")
+                self.login_sucesso.emit()
+                print("Sinal emitido!")
+                self._atualizar_label_status(msg)
+            else:
+                print(f"Erro no login 2FA: {msg}")
+                self._atualizar_label_status(msg)
+        except Exception as e:
+            print(f"ERRO em _confirmar_senha_async: {e}")
+            import traceback
+            traceback.print_exc()
+            self._atualizar_label_status(traduzir_erro(e))
+        finally:
+            self._na_interface.emit(lambda: self.botao_confirmar_senha.setEnabled(True))
+            
+    def trocar_tela_animada(self, indice, duracao=TRANSITION_DURATION):
+        """Anima troca de tela"""
+        print(f"trocar_tela_animada chamado com índice={indice}")
+        tela_atual = self.stack.currentWidget()
+        efeito = QGraphicsOpacityEffect()
+        tela_atual.setGraphicsEffect(efeito)
+        
+        anim_out = QPropertyAnimation(efeito, b"opacity")
+        anim_out.setDuration(duracao)
+        anim_out.setStartValue(1)
+        anim_out.setEndValue(0)
+        
+        def trocar():
+            print(f"Executando troca para índice {indice}")
+            tela_atual.setGraphicsEffect(None)
+            self.stack.setCurrentIndex(indice)
+            print(f"Índice atual do stack: {self.stack.currentIndex()}")
+            
+            nova_tela = self.stack.currentWidget()
+            efeito_in = QGraphicsOpacityEffect()
+            nova_tela.setGraphicsEffect(efeito_in)
+            
+            anim_in = QPropertyAnimation(efeito_in, b"opacity")
+            anim_in.setDuration(duracao)
+            anim_in.setStartValue(0)
+            anim_in.setEndValue(1)
+            nova_tela.anim = anim_in
+            anim_in.start()
+            print("Animação de entrada iniciada")
+            
+        anim_out.finished.connect(trocar)
+        tela_atual.anim = anim_out
+        anim_out.start()
+        print("Animação de saída iniciada")
+        
+    def obter_cliente(self):
+        """Retorna cliente"""
+        if not self.telegram_client.api_id or not self.telegram_client.api_hash:
+            api_id, api_hash = LoginManager.carregar_credenciais()
+            if api_id and api_hash:
+                self.telegram_client.api_id = api_id
+                self.telegram_client.api_hash = api_hash
+        
+        return self.telegram_client

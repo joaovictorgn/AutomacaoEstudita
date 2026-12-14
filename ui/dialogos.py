@@ -1,0 +1,550 @@
+"""
+Janelas auxiliares: resultado do disparo, histórico e agendamentos
+"""
+import asyncio
+from collections import defaultdict
+from datetime import datetime
+
+from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
+                             QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
+                             QPushButton, QSplitter, QTableWidget, QTableWidgetItem, QTabWidget,
+                             QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+
+from ui import styles as estilo
+from utils import historico
+
+ESTILO_TABELA = f"""
+    QTableWidget, QTreeWidget {{
+        background-color: {estilo.CARD}; border: 1px solid {estilo.BORDA};
+        border-radius: 8px; gridline-color: {estilo.BORDA}; outline: none;
+    }}
+    QHeaderView::section {{
+        background-color: {estilo.CARD_DESTAQUE}; color: {estilo.TEXTO_2};
+        border: none; border-bottom: 1px solid {estilo.BORDA}; padding: 6px 8px; font-weight: bold;
+    }}
+    QTableWidget::item, QTreeWidget::item {{ padding: 4px; }}
+    QTableWidget::item:selected, QTreeWidget::item:selected {{
+        background-color: {estilo.AMARELO_SUAVE}; color: {estilo.AMARELO_FORTE};
+    }}
+    QTreeWidget::indicator {{
+        width: 14px; height: 14px; border: 2px solid {estilo.TEXTO_APAGADO};
+        border-radius: 4px; background-color: {estilo.FUNDO};
+    }}
+    QTreeWidget::indicator:checked {{
+        background-color: {estilo.AMARELO}; border-color: {estilo.AMARELO};
+        image: url(ui/icons/check.svg);
+    }}
+    QTreeWidget::indicator:indeterminate {{
+        background-color: {estilo.AMARELO_SUAVE}; border-color: {estilo.AMARELO};
+    }}
+"""
+
+
+def _tabela(colunas, linhas):
+    """Tabela só de leitura; a primeira e a última coluna dividem o espaço que sobra"""
+    tabela = QTableWidget(len(linhas), len(colunas))
+    tabela.setStyleSheet(ESTILO_TABELA)
+    tabela.setHorizontalHeaderLabels(colunas)
+    tabela.verticalHeader().setVisible(False)
+    tabela.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    tabela.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    for i, linha in enumerate(linhas):
+        for j, valor in enumerate(linha):
+            item = QTableWidgetItem(valor)
+            item.setToolTip(valor)
+            tabela.setItem(i, j, item)
+    cabecalho = tabela.horizontalHeader()
+    for j in range(len(colunas)):
+        esticar = j in (0, len(colunas) - 1)
+        cabecalho.setSectionResizeMode(j, QHeaderView.ResizeMode.Stretch if esticar
+                                       else QHeaderView.ResizeMode.ResizeToContents)
+    return tabela
+
+
+# =============================================================================
+# RESULTADO DO DISPARO
+# =============================================================================
+
+class ResultadoDialog(QDialog):
+    """Mostra quem recebeu e quem não recebeu. Aceito = o usuário quer reenviar aos que faltaram."""
+
+    def __init__(self, parent, grupos, agendado, cancelado):
+        super().__init__(parent)
+        ok = [g for g in grupos if g["enviados"] >= g["total"]]
+        faltaram = [g for g in grupos if g["enviados"] < g["total"]]
+
+        if cancelado:
+            titulo = "Disparo interrompido"
+        elif faltaram:
+            titulo = "Disparo concluído com falhas"
+        else:
+            titulo = "Mensagens agendadas" if agendado else "Disparo concluído"
+        self.setWindowTitle(titulo)
+        self.resize(760, 520)
+
+        layout = QVBoxLayout(self)
+        rotulo = QLabel(titulo)
+        rotulo.setStyleSheet(estilo.STYLE_TITULO)
+        layout.addWidget(rotulo)
+
+        verbo = "com agendamento" if agendado else "receberam"
+        resumo = f"✅ {len(ok)} de {len(grupos)} grupo(s) {verbo}"
+        if faltaram:
+            resumo += f"   •   ❌ {len(faltaram)} ficaram sem {'agendamento' if agendado else 'receber'}"
+        label_resumo = QLabel(resumo)
+        label_resumo.setWordWrap(True)
+        layout.addWidget(label_resumo)
+        if agendado and ok:
+            layout.addWidget(QLabel("O Telegram enviará no horário escolhido. Você pode fechar o aplicativo."))
+
+        abas = QTabWidget()
+        abas.addTab(_tabela(["Grupo", "Situação", "Motivo"],
+                            [[g["nome"], historico.situacao(g, agendado), g["erro"]] for g in faltaram]),
+                    f"{'Não agendados' if agendado else 'Não receberam'} ({len(faltaram)})")
+        abas.addTab(_tabela(["Grupo", "Aluno"], [[g["nome"], g["aluno"]] for g in ok]),
+                    f"{'Agendados' if agendado else 'Receberam'} ({len(ok)})")
+        abas.setCurrentIndex(0 if faltaram else 1)
+        layout.addWidget(abas, 1)
+
+        botoes = QHBoxLayout()
+        botoes.addStretch(1)
+        if faltaram:
+            reenviar = QPushButton(f"🔁 Reenviar para os {len(faltaram)} que faltaram")
+            reenviar.setProperty("tipo", "suave")
+            reenviar.setAutoDefault(False)
+            reenviar.clicked.connect(self.accept)
+            botoes.addWidget(reenviar)
+        fechar = QPushButton("Fechar")
+        fechar.setDefault(True)
+        fechar.clicked.connect(self.reject)
+        botoes.addWidget(fechar)
+        layout.addLayout(botoes)
+
+
+# =============================================================================
+# HISTÓRICO
+# =============================================================================
+
+class HistoricoDialog(QDialog):
+    """Lista os disparos já feitos, com a situação de cada grupo, e exporta para Excel.
+    Também é por aqui que se edita ou apaga o último disparo: depois de fechar, "acao" diz
+    o que o usuário escolheu ("editar", "apagar" ou None)."""
+
+    def __init__(self, parent, ultimo, ocupado):
+        super().__init__(parent)
+        self.acao = None
+        self.setWindowTitle("Histórico de disparos")
+        self.resize(1080, 680)
+        self.disparos = historico.carregar()
+
+        layout = QVBoxLayout(self)
+        titulo = QLabel("Histórico de disparos")
+        titulo.setStyleSheet(estilo.STYLE_TITULO)
+        layout.addWidget(titulo)
+
+        if ultimo:
+            layout.addWidget(self._criar_cartao_ultimo(ultimo, ocupado))
+
+        divisor = QSplitter(Qt.Orientation.Horizontal)
+        self.lista = QListWidget()
+        for d in self.disparos:
+            ok, total = historico.contar(d)
+            icone = "📅" if d["agendado_para"] else "✉️"
+            aviso = "" if ok == total else "  ⚠️"
+            data = datetime.fromisoformat(d["data"]).strftime("%d/%m/%Y %H:%M")
+            trecho = " ".join(d["mensagem"].split()) or "(só imagem)"
+            trecho = trecho[:45] + "…" if len(trecho) > 45 else trecho
+            self.lista.addItem(QListWidgetItem(f"{icone} {data}  •  {ok}/{total} grupo(s){aviso}\n{trecho}"))
+        self.lista.currentRowChanged.connect(self._mostrar)
+        divisor.addWidget(self.lista)
+
+        self.painel = QWidget()
+        self.painel.setProperty("transparente", True)
+        layout_painel = QVBoxLayout(self.painel)
+        layout_painel.setContentsMargins(10, 0, 0, 0)
+        self.label_detalhes = QLabel("Nenhum disparo registrado ainda. Os próximos aparecerão aqui.")
+        self.label_detalhes.setTextFormat(Qt.TextFormat.PlainText)
+        self.label_detalhes.setWordWrap(True)
+        layout_painel.addWidget(self.label_detalhes)
+        self.texto = QTextEdit()
+        self.texto.setReadOnly(True)
+        self.texto.setMaximumHeight(170)
+        layout_painel.addWidget(self.texto)
+        self.tabela = _tabela([], [])
+        layout_painel.addWidget(self.tabela, 1)
+        divisor.addWidget(self.painel)
+        divisor.setSizes([380, 700])
+        layout.addWidget(divisor, 1)
+
+        botoes = QHBoxLayout()
+        self.botao_um = QPushButton("Exportar este disparo")
+        self.botao_um.clicked.connect(lambda: self._exportar([self.disparos[self.lista.currentRow()]]))
+        self.botao_todos = QPushButton("📊 Exportar tudo para Excel")
+        self.botao_todos.setProperty("tipo", "suave")
+        self.botao_todos.clicked.connect(lambda: self._exportar(self.disparos))
+        for botao in (self.botao_um, self.botao_todos):
+            botao.setAutoDefault(False)
+            botao.setEnabled(bool(self.disparos))
+            botoes.addWidget(botao)
+        botoes.addStretch(1)
+        fechar = QPushButton("Fechar")
+        fechar.clicked.connect(self.reject)
+        botoes.addWidget(fechar)
+        layout.addLayout(botoes)
+
+        if self.disparos:
+            self.lista.setCurrentRow(0)
+        else:
+            self.texto.hide()
+            self.tabela.hide()
+
+    def _criar_cartao_ultimo(self, ultimo, ocupado):
+        """Faixa com o resumo do último disparo e os botões de editar e apagar"""
+        agendado = bool(ultimo.get("agendado"))
+        envios = ultimo["envios"]
+        n_msgs = sum(len(e["ids"]) for e in envios)
+
+        cartao = QWidget()
+        cartao.setObjectName("cartaoUltimo")
+        cartao.setStyleSheet(f"#cartaoUltimo {{ background-color: {estilo.CARD_DESTAQUE}; "
+                             f"border: 1px solid {estilo.BORDA}; border-radius: 10px; }}")
+        linha = QHBoxLayout(cartao)
+        texto = QLabel(f"Último disparo ({'agendado' if agendado else 'enviado'} em {ultimo.get('data', '?')}): "
+                       f"{len(envios)} grupo(s), {n_msgs} mensagem(ns)")
+        texto.setWordWrap(True)
+        linha.addWidget(texto, 1)
+
+        editar = QPushButton("✏️ Editar texto")
+        editar.setProperty("tipo", "suave")
+        editar.clicked.connect(lambda: self._escolher("editar"))
+        apagar = QPushButton("🗑 Cancelar agendamentos" if agendado else "🗑 Apagar mensagens")
+        apagar.setProperty("tipo", "destrutivo")
+        apagar.clicked.connect(lambda: self._escolher("apagar"))
+        for botao in (editar, apagar):
+            botao.setAutoDefault(False)
+            botao.setEnabled(not ocupado)
+            if ocupado:
+                botao.setToolTip("Espere a operação em andamento terminar")
+            linha.addWidget(botao)
+        return cartao
+
+    def _escolher(self, acao):
+        self.acao = acao
+        self.accept()
+
+    def _mostrar(self, indice):
+        if indice < 0:
+            return
+        d = self.disparos[indice]
+        agendado = bool(d["agendado_para"])
+        ok, total = historico.contar(d)
+        linhas = [f"{ok} de {total} grupo(s) {'com agendamento' if agendado else 'receberam'}"]
+        if agendado:
+            datas = [datetime.fromisoformat(x).strftime("%d/%m/%Y %H:%M") for x in d["agendado_para"]]
+            linhas.append("Agendado para: " + ", ".join(datas[:6])
+                          + (f" e mais {len(datas) - 6}" if len(datas) > 6 else ""))
+        if d["imagens"]:
+            linhas.append(f"📎 {d['imagens']} imagem(ns)")
+        if d["cancelado"]:
+            linhas.append("⏹ Interrompido antes do fim")
+        linhas += [f"📝 {o}" for o in d["observacoes"]]
+        self.label_detalhes.setText("\n".join(linhas))
+        self.texto.setPlainText(d["mensagem"])
+
+        # Quem não recebeu aparece primeiro
+        grupos = sorted(d["grupos"], key=lambda g: g["enviados"] >= g["total"])
+        nova = _tabela(["Grupo", "Aluno", "Situação", "Motivo"],
+                       [[g["nome"], g["aluno"], historico.situacao(g, agendado), g["erro"]] for g in grupos])
+        self.painel.layout().replaceWidget(self.tabela, nova)
+        self.tabela.deleteLater()
+        self.tabela = nova
+
+    def _exportar(self, disparos):
+        sugestao = f"disparos_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
+        caminho, _ = QFileDialog.getSaveFileName(self, "Exportar para Excel", sugestao, "Excel (*.xlsx)")
+        if not caminho:
+            return
+        if not caminho.lower().endswith(".xlsx"):
+            caminho += ".xlsx"
+        try:
+            historico.exportar_excel(disparos, caminho)
+        except ImportError:
+            QMessageBox.warning(self, "Erro", "Falta instalar o openpyxl:\n\npip install -r requirements.txt")
+        except PermissionError:
+            QMessageBox.warning(self, "Erro", "Não foi possível gravar. Se a planilha estiver aberta no Excel, "
+                                              "feche-a e tente de novo.")
+        except Exception as e:
+            QMessageBox.warning(self, "Erro", f"Não foi possível exportar:\n{e}")
+        else:
+            QMessageBox.information(self, "Exportado", f"Planilha salva em:\n{caminho}")
+
+
+# =============================================================================
+# AGENDAMENTOS
+# =============================================================================
+
+class ListarAgendadosThread(QThread):
+    """Consulta no Telegram as mensagens agendadas de cada grupo"""
+
+    progresso = pyqtSignal(int, int)
+    concluido = pyqtSignal(list, list)  # agendamentos, erros (texto)
+
+    _vivas = set()  # evita que o Python destrua a thread ainda em execução se a janela for fechada
+
+    def __init__(self, client, loop, grupos):
+        super().__init__()
+        self.client = client
+        self.loop = loop
+        self.grupos = grupos
+        self.cancelado = False
+        self._vivas.add(self)
+        self.finished.connect(lambda: self._vivas.discard(self))
+
+    def run(self):
+        itens, erros = [], []
+        try:
+            asyncio.run_coroutine_threadsafe(self._listar(itens, erros), self.loop).result()
+        except Exception as e:
+            erros.append(f"Erro inesperado: {e}")
+        self.concluido.emit(itens, erros)
+
+    async def _listar(self, itens, erros):
+        from telethon import functions
+
+        for i, grupo in enumerate(self.grupos, 1):
+            if self.cancelado:
+                return
+            try:
+                res = await self.client(functions.messages.GetScheduledHistoryRequest(
+                    peer=grupo["entity"], hash=0))
+                itens.extend(self._agrupar(grupo, res.messages))
+            except Exception as e:
+                erros.append(f"{grupo['nome']}: {e}")
+            self.progresso.emit(i, len(self.grupos))
+            await asyncio.sleep(0.2)
+
+    @staticmethod
+    def _agrupar(grupo, mensagens):
+        """Uma entrada por envio: as fotos de um álbum são várias mensagens com o mesmo grouped_id"""
+        envios = {}
+        for m in mensagens:
+            if getattr(m, "date", None) is None:
+                continue
+            chave = getattr(m, "grouped_id", None) or f"m{m.id}"
+            envio = envios.setdefault(chave, {"grupo_id": grupo["id"], "grupo_nome": grupo["nome"],
+                                              "data": m.date.astimezone(), "texto": "", "ids": []})
+            envio["ids"].append(m.id)
+            envio["texto"] = envio["texto"] or getattr(m, "message", "") or ""
+        return list(envios.values())
+
+
+class AgendamentosDialog(QDialog):
+    """Mostra as mensagens agendadas no Telegram, por data, e cancela as marcadas"""
+
+    # {grupo_id: set(ids das mensagens canceladas)}
+    cancelados = pyqtSignal(dict)
+
+    def __init__(self, parent, telegram_client, loop, grupos, ids_conhecidos):
+        super().__init__(parent)
+        self.telegram_client = telegram_client
+        self.loop = loop
+        self.grupos = grupos
+        self.ids_conhecidos = ids_conhecidos  # grupos com agendamento feito por este app
+        self.itens = []
+        self._grupos_consultados = []
+        self.thread_listar = None
+        self.thread_cancelar = None
+
+        self.setWindowTitle("Agendamentos")
+        self.resize(920, 640)
+        layout = QVBoxLayout(self)
+        titulo = QLabel("Agendamentos")
+        titulo.setStyleSheet(estilo.STYLE_TITULO)
+        layout.addWidget(titulo)
+
+        self.label_status = QLabel("")
+        self.label_status.setWordWrap(True)
+        layout.addWidget(self.label_status)
+
+        self.filtro = QLineEdit()
+        self.filtro.setPlaceholderText("Filtrar por grupo ou texto da mensagem...")
+        self.filtro.textChanged.connect(self._montar_arvore)
+        layout.addWidget(self.filtro)
+
+        self.arvore = QTreeWidget()
+        self.arvore.setStyleSheet(ESTILO_TABELA)
+        self.arvore.setHeaderLabels(["Data / Grupo", "Mensagem"])
+        self.arvore.setColumnWidth(0, 420)
+        self.arvore.itemChanged.connect(lambda *_: self._atualizar_botoes())
+        layout.addWidget(self.arvore, 1)
+
+        self.barra = QProgressBar()
+        self.barra.setTextVisible(False)
+        layout.addWidget(self.barra)
+
+        botoes = QHBoxLayout()
+        self.botao_atualizar = QPushButton("🔄 Atualizar")
+        self.botao_atualizar.clicked.connect(lambda: self._listar(self._grupos_consultados))
+        self.botao_todos = QPushButton(f"🔎 Procurar em todos os {len(grupos)} grupos")
+        self.botao_todos.setToolTip("Encontra também o que foi agendado direto no Telegram")
+        self.botao_todos.clicked.connect(lambda: self._listar(self.grupos))
+        self.botao_cancelar = QPushButton("")
+        self.botao_cancelar.setProperty("tipo", "destrutivo")
+        self.botao_cancelar.clicked.connect(self._cancelar_marcados)
+        self.botao_fechar = QPushButton("Fechar")
+        self.botao_fechar.clicked.connect(self.reject)
+        for botao in (self.botao_atualizar, self.botao_todos):
+            botao.setAutoDefault(False)
+            botoes.addWidget(botao)
+        botoes.addStretch(1)
+        self.botao_cancelar.setAutoDefault(False)
+        botoes.addWidget(self.botao_cancelar)
+        botoes.addWidget(self.botao_fechar)
+        layout.addLayout(botoes)
+
+        self._listar([g for g in grupos if g["id"] in ids_conhecidos])
+
+    # ---------- Consulta ----------
+
+    def _ocupado(self):
+        return self.thread_listar is not None or self.thread_cancelar is not None
+
+    def _listar(self, grupos):
+        self._grupos_consultados = grupos
+        if not grupos:
+            self.itens = []
+            self._montar_arvore()
+            self._mostrar_total([])
+            return
+        self.label_status.setText(f"⏳ Consultando {len(grupos)} grupo(s) no Telegram...")
+        self.barra.setValue(0)
+        self.thread_listar = ListarAgendadosThread(self.telegram_client.client, self.loop, grupos)
+        self.thread_listar.progresso.connect(self._progresso)
+        self.thread_listar.concluido.connect(self._ao_listar)
+        self._atualizar_botoes()
+        self.thread_listar.start()
+
+    def _progresso(self, atual, total):
+        self.barra.setValue(int(atual / total * 100))
+
+    def _ao_listar(self, itens, erros):
+        self.thread_listar = None
+        self.itens = sorted(itens, key=lambda i: (i["data"], i["grupo_nome"]))
+        self._montar_arvore()
+        self._mostrar_total(erros)
+
+    def _mostrar_total(self, erros):
+        grupos = {i["grupo_id"] for i in self.itens}
+        if self.itens:
+            texto = f"{len(self.itens)} envio(s) agendado(s) em {len(grupos)} grupo(s)."
+        else:
+            texto = "Nenhum agendamento encontrado."
+        if len(self._grupos_consultados) < len(self.grupos):
+            texto += (" Só foram consultados os grupos agendados por este app; use \"Procurar em todos\" "
+                      "para ver os demais.")
+        if erros:
+            texto += f"\n⚠️ {len(erros)} grupo(s) não puderam ser consultados. Ex.: {erros[0]}"
+        self.label_status.setText(texto)
+
+    # ---------- Lista ----------
+
+    def _montar_arvore(self, *_):
+        busca = self.filtro.text().strip().casefold()
+        por_data = defaultdict(list)
+        for item in self.itens:
+            if busca in f"{item['grupo_nome']} {item['texto']}".casefold():
+                por_data[item["data"].replace(second=0, microsecond=0)].append(item)
+
+        self.arvore.blockSignals(True)
+        self.arvore.clear()
+        marcavel = Qt.ItemFlag.ItemIsUserCheckable
+        for data, itens in sorted(por_data.items()):
+            pai = QTreeWidgetItem([f"📅 {data.strftime('%d/%m/%Y às %H:%M')}  ({len(itens)} grupo(s))", ""])
+            pai.setFlags(pai.flags() | marcavel | Qt.ItemFlag.ItemIsAutoTristate)
+            for item in itens:
+                texto = " ".join(item["texto"].split()) or "(só imagem)"
+                filho = QTreeWidgetItem([item["grupo_nome"], texto])
+                filho.setToolTip(0, item["grupo_nome"])
+                filho.setToolTip(1, item["texto"])
+                filho.setFlags(filho.flags() | marcavel)
+                filho.setCheckState(0, Qt.CheckState.Unchecked)
+                filho.setData(0, Qt.ItemDataRole.UserRole, item)
+                pai.addChild(filho)
+            self.arvore.addTopLevelItem(pai)
+        if len(por_data) == 1:
+            self.arvore.expandAll()
+        self.arvore.blockSignals(False)
+        self._atualizar_botoes()
+
+    def _marcados(self):
+        marcados = []
+        for i in range(self.arvore.topLevelItemCount()):
+            pai = self.arvore.topLevelItem(i)
+            for j in range(pai.childCount()):
+                if pai.child(j).checkState(0) == Qt.CheckState.Checked:
+                    marcados.append(pai.child(j).data(0, Qt.ItemDataRole.UserRole))
+        return marcados
+
+    def _atualizar_botoes(self):
+        ocupado = self._ocupado()
+        n = len(self._marcados())
+        self.botao_cancelar.setText(f"🗑 Cancelar {n} envio(s)" if n else "Marque o que deseja cancelar")
+        self.botao_cancelar.setEnabled(n > 0 and not ocupado)
+        self.botao_atualizar.setEnabled(bool(self._grupos_consultados) and not ocupado)
+        self.botao_todos.setEnabled(bool(self.grupos) and not ocupado)
+        self.arvore.setEnabled(not ocupado)
+        self.filtro.setEnabled(not ocupado)
+        self.botao_fechar.setEnabled(self.thread_cancelar is None)
+        self.barra.setVisible(ocupado)
+
+    # ---------- Cancelamento ----------
+
+    def _cancelar_marcados(self):
+        marcados = self._marcados()
+        grupos = {m["grupo_id"] for m in marcados}
+        resposta = QMessageBox.question(
+            self, "Cancelar agendamentos",
+            f"Cancelar {len(marcados)} envio(s) agendado(s) em {len(grupos)} grupo(s)?\n\n"
+            "Eles não serão mais enviados. Não dá para desfazer.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+        if resposta != QMessageBox.StandardButton.Yes:
+            return
+
+        envios = {}
+        for m in marcados:
+            envio = envios.setdefault(m["grupo_id"], {"grupo_id": m["grupo_id"],
+                                                      "grupo_nome": m["grupo_nome"], "ids": []})
+            envio["ids"].extend(m["ids"])
+        self._em_cancelamento = envios
+
+        from ui.main_window import ApagarDisparoThread  # aqui para evitar import circular
+        self.thread_cancelar = ApagarDisparoThread(
+            self.telegram_client, self.loop, list(envios.values()), True,
+            {g["id"]: g["entity"] for g in self.grupos})
+        self.thread_cancelar.progresso.connect(self._progresso)
+        self.thread_cancelar.concluido.connect(self._ao_cancelar)
+        self.label_status.setText("🗑 Cancelando agendamentos...")
+        self.barra.setValue(0)
+        self._atualizar_botoes()
+        self.thread_cancelar.start()
+
+    def _ao_cancelar(self, grupos_ok, erros):
+        self.thread_cancelar.wait()
+        self.thread_cancelar = None
+        feitos = {gid: set(self._em_cancelamento[gid]["ids"]) for gid in grupos_ok}
+        if feitos:
+            self.cancelados.emit(feitos)
+        if erros:
+            QMessageBox.warning(self, "Concluído com erros",
+                                "Não foi possível cancelar em:\n\n" + "\n".join(f"• {e}" for e in erros[:10]))
+        self._listar(self._grupos_consultados)  # mostra o que de fato sobrou no Telegram
+
+    def reject(self):
+        if self.thread_cancelar is not None:
+            return  # espera o cancelamento terminar
+        if self.thread_listar is not None:
+            self.thread_listar.cancelado = True
+            self.thread_listar.progresso.disconnect()
+            self.thread_listar.concluido.disconnect()
+        super().reject()

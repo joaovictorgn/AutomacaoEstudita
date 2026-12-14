@@ -1,0 +1,2 @@
+- O app avisa quando há uma versão nova e leva ao download.
+- O número da versão aparece no título da janela.

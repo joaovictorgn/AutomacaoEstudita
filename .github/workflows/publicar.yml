@@ -1,0 +1,26 @@
+# Ao receber uma tag de versão (ex.: v3.2), monta o .zip e publica em Releases.
+name: Publicar versão
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  publicar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Conferir se a tag é igual à VERSAO do config.py
+        run: |
+          versao=$(sed -n 's/^VERSAO = "\(.*\)"$/\1/p' config.py)
+          test "v$versao" = "$GITHUB_REF_NAME" || { echo "config.py tem $versao e a tag é $GITHUB_REF_NAME"; exit 1; }
+      - name: Montar o .zip e publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          zip="Automacao_Estudita_$GITHUB_REF_NAME.zip"
+          git archive --format=zip --prefix=AutomacaoEstudita/ -o "$zip" HEAD
+          gh release create "$GITHUB_REF_NAME" "$zip" --verify-tag --title "Versão ${GITHUB_REF_NAME#v}" --notes-file NOVIDADES.md

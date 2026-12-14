@@ -1,0 +1,16 @@
+# Dados do usuário: sessão do Telegram, chaves da API, histórico (nunca versionar)
+data/
+*.session
+*.session-journal
+login.txt
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# PyInstaller
+build/
+dist/
+*.spec

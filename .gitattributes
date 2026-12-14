@@ -1,0 +1,10 @@
+* text=auto
+*.bat text eol=crlf
+*.vbs text eol=crlf
+
+# Fora do .zip publicado
+.github/ export-ignore
+.gitattributes export-ignore
+.gitignore export-ignore
+README.md export-ignore
+NOVIDADES.md export-ignore
