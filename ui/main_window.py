@@ -7,6 +7,7 @@ import html
 import asyncio
 import random
 import unicodedata
+from datetime import datetime
 
 from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
                               QTextEdit, QLineEdit, QListWidget, QProgressBar,
@@ -22,6 +23,8 @@ from PyQt6.QtGui import (QDesktopServices, QFont, QImageReader, QPixmap, QTextCu
 from config import (WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTERVALO_MAX, INTERVALO_MEDIO,
                     VERSAO)
 from controllers.message_controller import MessageController
+from telegram import mensagens
+from ui.tarefas import PorGrupoThread
 from utils.group_manager import GroupManager
 from utils.icone import identificar_janela
 from utils import atualizacao, historico, preferencias
@@ -230,28 +233,6 @@ class CarregarGruposThread(QThread):
             self.erro.emit(str(e))
 
 
-async def enviar_mensagem(client, entity, mensagem, imagens, data_agendada=None):
-    """
-    Envia (ou agenda) uma mensagem, com ou sem imagens. Usada pelo disparo e pelo teste.
-    "imagens" são caminhos de arquivos ou mídias que já estão no Telegram.
-    Retorna a lista de mensagens criadas (álbum gera várias).
-    """
-    if imagens:
-        # Uma imagem: mensagem vira legenda. Várias: álbum, legenda na primeira mídia
-        arquivos = imagens[0] if len(imagens) == 1 else imagens
-        resultado = await client.send_file(
-            entity,
-            arquivos,
-            caption=mensagem if mensagem else None,
-            schedule=data_agendada
-        )
-    else:
-        resultado = await client.send_message(entity, mensagem, schedule=data_agendada)
-
-    mensagens = resultado if isinstance(resultado, (list, tuple)) else [resultado]
-    return [m for m in mensagens if getattr(m, 'id', None) is not None]
-
-
 class EnvioCancelado(Exception):
     """O usuário cancelou enquanto o envio esperava o prazo pedido pelo Telegram"""
 
@@ -261,17 +242,17 @@ class EnviarTesteThread(QThread):
 
     concluido = pyqtSignal(bool, str)  # sucesso, erro
 
-    def __init__(self, telegram_client_manager, loop, mensagem, imagens):
+    def __init__(self, telegram_client_manager, loop, mensagem, anexos):
         super().__init__()
         self.telegram_client_manager = telegram_client_manager
         self.loop = loop
         self.mensagem = mensagem
-        self.imagens = imagens
+        self.anexos = anexos
 
     def run(self):
         try:
             future = asyncio.run_coroutine_threadsafe(self._enviar(), self.loop)
-            future.result(timeout=120)
+            future.result(timeout=1800)  # um arquivo grande demora a subir
             self.concluido.emit(True, "")
         except Exception as e:
             print(f"Erro ao enviar teste: {e}")
@@ -279,7 +260,8 @@ class EnviarTesteThread(QThread):
 
     async def _enviar(self):
         # 'me' = conversa do usuário consigo mesmo (Mensagens Salvas)
-        await enviar_mensagem(self.telegram_client_manager.client, 'me', self.mensagem, self.imagens)
+        for parte in mensagens.separar_partes(self.anexos) or [None]:
+            await mensagens.enviar_parte(self.telegram_client_manager.client, 'me', self.mensagem, parte)
 
 
 class DisparoGruposThread(QThread):
@@ -294,7 +276,7 @@ class DisparoGruposThread(QThread):
     MAX_ESPERAS = 3  # vezes que espera o Telegram numa mesma mensagem antes de desistir do grupo
 
     def __init__(self, telegram_client_manager, grupos_selecionados, mensagem_template,
-                 loop_compartilhado, schedule_dates=None, imagens=None, datas_por_grupo=None):
+                 loop_compartilhado, schedule_dates=None, anexos=None, datas_por_grupo=None):
         super().__init__()
         self.telegram_client_manager = telegram_client_manager
         self.grupos = grupos_selecionados
@@ -306,12 +288,15 @@ class DisparoGruposThread(QThread):
         # Datas específicas de alguns grupos {grupo_id: [datas]}; usado no reenvio, para mandar
         # só as datas que faltaram num grupo que falhou no meio
         self.datas_por_grupo = datas_por_grupo or {}
-        self.imagens = imagens or []  # lista de caminhos de imagens a anexar
+        self.anexos = list(anexos or [])  # caminhos dos arquivos a anexar
+        # Cada parte sai numa chamada; [None] = só texto
+        self._partes = mensagens.separar_partes(self.anexos) or [None]
+        # Arquivos já enviados uma vez {parte: mídias}: os próximos grupos reaproveitam, sem novo upload
+        self._midias_prontas = {}
         self.pausado = False
         self.cancelado = False
-        # IDs das mensagens enviadas/agendadas, por grupo (usado para apagar o disparo depois)
-        # Cada item: {"grupo_id", "grupo_nome", "ids": [...]}
-        self.registro = []
+        # Envios feitos {grupo_id: [envio]}, no formato do histórico (para editar ou apagar depois)
+        self.registro = {}
         # Grupos em que o envio deu erro (usado para reenviar só neles)
         # Cada item: {"grupo": dict do grupo, "datas": [datas que faltaram], "erro": texto}
         self.falhas = []
@@ -320,8 +305,6 @@ class DisparoGruposThread(QThread):
         self.pendentes = []
         self.motivo_parada = "cancelado antes do envio"
         self._ids_processados = set()
-        # Imagens já enviadas uma vez: os próximos grupos reaproveitam, sem novo upload
-        self._midias_prontas = None
 
     def run(self):
         """Executa o disparo de mensagens"""
@@ -347,16 +330,50 @@ class DisparoGruposThread(QThread):
         self.finalizado.emit()
 
     async def _enviar_um(self, client, entity, mensagem, data_agendada):
-        """Envia (ou agenda) uma mensagem, com ou sem imagens anexadas. Se o Telegram pedir para
-        esperar, espera e tenta de novo.
-        Retorna a lista de IDs das mensagens criadas (álbum gera vários)."""
+        """Envia (ou agenda) uma mensagem com todos os anexos e retorna o envio, no formato do
+        histórico. Se parar no meio dos anexos, apaga o que já tinha saído: o grupo recebe tudo
+        ou nada, e o reenvio não repete arquivos."""
+        data = data_agendada.astimezone().replace(tzinfo=None) if data_agendada else datetime.now()
+        envio = {"data": data.isoformat(timespec="seconds"), "agendado": data_agendada is not None,
+                 "ids": [], "edicao": None}
+        try:
+            for i, parte in enumerate(self._partes):
+                if i:
+                    await asyncio.sleep(0.7)
+                criadas = await self._enviar_parte(client, entity, mensagem, i, data_agendada)
+                envio["ids"] += [m.id for m in criadas]
+                if parte and parte.legenda_em is not None and len(criadas) == len(parte.arquivos):
+                    envio["edicao"] = criadas[parte.legenda_em].id
+        except Exception as e:
+            if envio["ids"]:
+                await self._desfazer(client, entity, envio, e)
+            raise
+        if envio["edicao"] is None and envio["ids"]:
+            envio["edicao"] = envio["ids"][0]
+        return envio
+
+    async def _desfazer(self, client, entity, envio, erro):
+        """Apaga a parte que já tinha saído. Se não conseguir, guarda o envio incompleto em "erro"."""
+        try:
+            if envio["agendado"]:
+                await mensagens.apagar_agendadas(client, entity, envio["ids"])
+            else:
+                await client.delete_messages(entity, envio["ids"], revoke=True)
+        except Exception as e:
+            print(f"⚠️ Não foi possível desfazer o envio incompleto: {e!r}")
+            envio["edicao"] = envio["edicao"] or envio["ids"][0]
+            erro.envio_incompleto = envio
+
+    async def _enviar_parte(self, client, entity, mensagem, indice, data_agendada):
+        """Envia uma das partes da mensagem. Se o Telegram pedir para esperar, espera e tenta de novo."""
         from telethon import errors
 
+        parte = self._partes[indice]
         esperas = 0
         while True:
             try:
-                mensagens = await enviar_mensagem(client, entity, mensagem,
-                                                  self._midias_prontas or self.imagens, data_agendada)
+                criadas = await mensagens.enviar_parte(client, entity, mensagem, parte,
+                                                       self._midias_prontas.get(indice), data_agendada)
                 break
             except errors.FloodWaitError as e:
                 esperas += 1
@@ -370,15 +387,15 @@ class DisparoGruposThread(QThread):
                     raise EnvioCancelado()
             except (errors.FileReferenceExpiredError, errors.FileReferenceInvalidError,
                     errors.FileReferenceEmptyError, errors.MediaEmptyError):
-                if self._midias_prontas is None:
+                if indice not in self._midias_prontas:
                     raise
-                self._midias_prontas = None  # a referência venceu: envia os arquivos de novo
+                del self._midias_prontas[indice]  # a referência venceu: envia os arquivos de novo
 
-        if self.imagens and self._midias_prontas is None:
-            midias = [getattr(m, 'media', None) for m in mensagens]
-            if len(midias) == len(self.imagens) and all(midias):
-                self._midias_prontas = midias
-        return [m.id for m in mensagens]
+        if parte and indice not in self._midias_prontas:
+            midias = [getattr(m, 'media', None) for m in criadas]
+            if len(midias) == len(parte.arquivos) and all(midias):
+                self._midias_prontas[indice] = midias
+        return criadas
 
     async def _esperar(self, segundos):
         """Espera que termina na hora se o disparo for cancelado"""
@@ -421,8 +438,7 @@ class DisparoGruposThread(QThread):
             erro = None
             datas_faltantes = []
             enviados = 0
-            ids_grupo = []
-            ids_edicao = []  # 1ª mensagem de cada envio (num álbum, só ela leva a legenda)
+            envios = self.registro.setdefault(grupo['id'], [])
 
             for k, data in enumerate(datas, 1):
                 # A pausa vem antes da checagem: cancelar durante a pausa não pode enviar mais nada
@@ -431,19 +447,25 @@ class DisparoGruposThread(QThread):
                     break
 
                 try:
-                    ids_envio = await self._enviar_um(client, grupo['entity'], mensagem, data)
-                    ids_grupo.extend(ids_envio)
-                    if ids_envio:
-                        ids_edicao.append(ids_envio[0])
-                except EnvioCancelado:
+                    envio = await self._enviar_um(client, grupo['entity'], mensagem, data)
+                    if envio["ids"]:
+                        envios.append(envio)
+                except EnvioCancelado as e:
+                    if hasattr(e, "envio_incompleto"):
+                        envios.append(e.envio_incompleto)
                     break
                 except Exception as e:
+                    incompleto = getattr(e, "envio_incompleto", None)
+                    if incompleto:
+                        envios.append(incompleto)
                     if isinstance(e, PeerFloodError):
                         # Conta limitada por excesso de envios: insistir só piora
                         self.motivo_parada = "o Telegram limitou os envios desta conta; tente mais tarde"
                         self.cancelado = True
                         e = self.motivo_parada
-                    texto_erro = str(e) or type(e).__name__
+                    texto_erro = mensagens.explicar_erro(e) if isinstance(e, Exception) else e
+                    if incompleto:
+                        texto_erro += " (uma parte da mensagem chegou ao grupo)"
                     erro = f"envio {k}/{por_grupo}: {texto_erro}" if por_grupo > 1 else texto_erro
                     datas_faltantes = datas[k - 1:]  # a que falhou e as seguintes
                     print(f"✗ Erro ao enviar para {grupo['nome']} ({erro})")
@@ -469,16 +491,6 @@ class DisparoGruposThread(QThread):
                                        "erro": self.motivo_parada})
             self._ids_processados.add(grupo['id'])
 
-            # Guarda os IDs (mesmo de envio parcial ou cancelado) para poder apagar depois
-            if ids_grupo:
-                self.registro.append({
-                    "grupo_id": grupo['id'],
-                    "grupo_nome": grupo['nome'],
-                    "nome_aluno": nome_aluno,
-                    "ids": ids_grupo,
-                    "ids_edicao": ids_edicao,
-                })
-
             if erro:
                 self.falhas.append({"grupo": grupo, "datas": datas_faltantes, "erro": erro})
                 self.mensagem_enviada.emit(grupo['nome'], nome_aluno, False, erro)
@@ -489,7 +501,6 @@ class DisparoGruposThread(QThread):
     def resultado(self):
         """Situação final de cada grupo, no formato do histórico (ver utils/historico.py)"""
         faltas = {f["grupo"]["id"]: f for f in self.falhas + self.pendentes}
-        ids = {r["grupo_id"]: r["ids"] for r in self.registro}
         grupos = []
         for g in self.grupos:
             total = len(self._datas_do_grupo(g))
@@ -497,7 +508,8 @@ class DisparoGruposThread(QThread):
             grupos.append({
                 "grupo_id": g["id"], "nome": g["nome"], "aluno": g.get("nome_aluno", ""),
                 "enviados": total - (len(falta["datas"]) if falta else 0), "total": total,
-                "erro": falta["erro"] if falta else "", "ids": list(ids.get(g["id"], [])),
+                "erro": falta["erro"] if falta else "", "envios": list(self.registro.get(g["id"], [])),
+                "apagado": False,
             })
         return grupos
 
@@ -518,152 +530,6 @@ class DisparoGruposThread(QThread):
         print("⏹ Disparo cancelado")
 
 
-class ApagarDisparoThread(QThread):
-    """Thread que apaga as mensagens de um disparo (ou cancela os agendamentos)"""
-
-    progresso = pyqtSignal(int, int)   # grupos processados, total de grupos
-    concluido = pyqtSignal(list, list)  # ids dos grupos concluídos, erros (texto)
-
-    def __init__(self, telegram_client_manager, loop, envios, agendado, entidades):
-        super().__init__()
-        self.telegram_client_manager = telegram_client_manager
-        self.loop = loop
-        self.envios = envios          # [{"grupo_id", "grupo_nome", "ids"}]
-        self.agendado = agendado      # True: mensagens ainda agendadas no Telegram
-        self.entidades = entidades    # {grupo_id: entity} dos grupos carregados
-
-    def run(self):
-        apagados, erros = [], []
-        try:
-            future = asyncio.run_coroutine_threadsafe(self._apagar(apagados, erros), self.loop)
-            future.result()
-        except Exception as e:
-            print(f"Erro ao apagar disparo: {e}")
-            import traceback
-            traceback.print_exc()
-            erros.append(f"Erro inesperado: {e}")
-        self.concluido.emit(apagados, erros)
-
-    async def _apagar(self, apagados, erros):
-        client = self.telegram_client_manager.client
-        total = len(self.envios)
-
-        for i, envio in enumerate(self.envios, 1):
-            try:
-                entity = self.entidades.get(envio['grupo_id'])
-                if entity is None:
-                    entity = await client.get_entity(envio['grupo_id'])
-                await self._apagar_envio(client, entity, envio['ids'])
-                apagados.append(envio['grupo_id'])
-                print(f"🗑 Apagado em: {envio['grupo_nome']} ({len(envio['ids'])} msg)")
-            except Exception as e:
-                erros.append(f"{envio['grupo_nome']}: {e}")
-                print(f"✗ Erro ao apagar em {envio['grupo_nome']}: {e}")
-
-            self.progresso.emit(i, total)
-            if i < total:
-                await asyncio.sleep(0.5)
-
-    async def _apagar_envio(self, client, entity, ids):
-        """Apaga as mensagens de um grupo (uma nova tentativa se o Telegram pedir para esperar)"""
-        from telethon import functions
-        from telethon.errors import FloodWaitError
-
-        for tentativa in range(2):
-            try:
-                if self.agendado:
-                    # Mensagens agendadas têm IDs próprios e outra chamada de exclusão
-                    await client(functions.messages.DeleteScheduledMessagesRequest(peer=entity, id=ids))
-                else:
-                    await client.delete_messages(entity, ids, revoke=True)  # apaga para todos
-                return
-            except FloodWaitError as e:
-                if tentativa == 1:
-                    raise
-                await asyncio.sleep(e.seconds + 1)
-
-
-class EditarDisparoThread(QThread):
-    """Thread que edita o texto (ou a legenda) das mensagens de um disparo"""
-
-    progresso = pyqtSignal(int, int)    # grupos processados, total de grupos
-    concluido = pyqtSignal(list, list)  # ids dos grupos editados, erros (texto)
-
-    def __init__(self, telegram_client_manager, loop, envios, agendado, entidades,
-                 nomes_alunos, texto_template):
-        super().__init__()
-        self.telegram_client_manager = telegram_client_manager
-        self.loop = loop
-        self.envios = envios
-        self.agendado = agendado
-        self.entidades = entidades          # {grupo_id: entity}
-        self.nomes_alunos = nomes_alunos    # {grupo_id: nome do aluno} para o {nome}
-        self.texto_template = texto_template
-
-    def run(self):
-        editados, erros = [], []
-        try:
-            future = asyncio.run_coroutine_threadsafe(self._editar(editados, erros), self.loop)
-            future.result()
-        except Exception as e:
-            print(f"Erro ao editar disparo: {e}")
-            import traceback
-            traceback.print_exc()
-            erros.append(f"Erro inesperado: {e}")
-        self.concluido.emit(editados, erros)
-
-    async def _editar(self, editados, erros):
-        client = self.telegram_client_manager.client
-        total = len(self.envios)
-
-        for i, envio in enumerate(self.envios, 1):
-            try:
-                entity = self.entidades.get(envio['grupo_id'])
-                if entity is None:
-                    entity = await client.get_entity(envio['grupo_id'])
-                texto = GroupManager.personalizar_mensagem_grupo(
-                    self.texto_template, self.nomes_alunos.get(envio['grupo_id'], ''))
-                await self._editar_envio(client, entity, envio.get('ids_edicao') or envio['ids'], texto)
-                editados.append(envio['grupo_id'])
-                print(f"✏️ Editado em: {envio['grupo_nome']}")
-            except Exception as e:
-                erros.append(f"{envio['grupo_nome']}: {str(e) or type(e).__name__}")
-                print(f"✗ Erro ao editar em {envio['grupo_nome']}: {e}")
-
-            self.progresso.emit(i, total)
-            if i < total:
-                await asyncio.sleep(random.uniform(INTERVALO_MIN, INTERVALO_MAX))
-
-    async def _editar_envio(self, client, entity, ids, texto):
-        """Edita as mensagens de um grupo (uma nova tentativa se o Telegram pedir para esperar)"""
-        from telethon import functions
-        from telethon.errors import FloodWaitError, MessageNotModifiedError
-
-        datas = {}
-        if self.agendado:
-            # Mensagem agendada só é editada informando a data em que está agendada
-            res = await client(functions.messages.GetScheduledMessagesRequest(peer=entity, id=ids))
-            datas = {m.id: m.date for m in res.messages if hasattr(m, 'date')}
-            faltando = [i for i in ids if i not in datas]
-            if faltando:
-                raise Exception("mensagem agendada não encontrada (já foi enviada ou cancelada?)")
-
-        for msg_id in ids:
-            for tentativa in range(2):
-                try:
-                    if self.agendado:
-                        await client.edit_message(entity, msg_id, texto, schedule=datas[msg_id])
-                    else:
-                        await client.edit_message(entity, msg_id, texto)
-                    break
-                except MessageNotModifiedError:
-                    break  # já está com esse texto
-                except FloodWaitError as e:
-                    if tentativa == 1:
-                        raise
-                    await asyncio.sleep(e.seconds + 1)
-
-
 class MainWindow(QWidget):
     """Janela principal do aplicativo"""
 
@@ -681,26 +547,26 @@ class MainWindow(QWidget):
         self.telegram_client = telegram_client
         self.loop = loop
         self.thread_disparo = None
-        self.thread_apagar = None
         self.thread_carregamento = None
         self.thread_teste = None
-        self._ultimo_em_apagamento = None
-        self.thread_editar = None
-        self._ultimo_em_edicao = None
-        self._texto_em_edicao = None
+        self.thread_historico = None         # edição ou exclusão de um disparo do histórico
         self.falhas_ultimo = []              # grupos que falharam no último disparo (para reenviar)
-        self._params_ultimo_disparo = None   # mensagem/datas/imagens do último disparo
+        self._params_ultimo_disparo = None   # mensagem/datas/anexos do último disparo
         self._modo_reenvio = False           # True enquanto roda um reenvio aos que falharam
         self._id_historico = None            # registro do último disparo no histórico
         self._fechar_sem_confirmar = False   # True ao sair da conta
         self._ano_inicial = None             # ano de filtro salvo, aplicado quando os anos carregarem
         self.todos_grupos = []
         self.grupos_filtrados = []  # grupos que passam nos filtros atuais
-        self.imagens_anexadas = []  # lista de caminhos das imagens anexadas
+        self.anexos = []  # caminhos dos arquivos anexados (fotos, PDFs...)
 
         # Preferências salvas (preferencias.json, em %APPDATA%)
         self.prefs = preferencias.carregar()
         self.modelos = preferencias.carregar_modelos()  # modelos de mensagem (modelos.json, em %APPDATA%)
+        try:
+            historico.importar_ultimo_disparo()
+        except (OSError, KeyError, TypeError) as e:
+            print(f"⚠️ Não foi possível passar o último disparo para o histórico: {e!r}")
         # grupos marcados (independe de filtro e de aba); restaurados se a opção estiver ligada
         self.ids_selecionados = (set(self.prefs["grupos_selecionados"])
                                  if self.prefs["manter_grupos_selecionados"] else set())
@@ -996,7 +862,7 @@ class MainWindow(QWidget):
     def confirmar_logout(self):
         """Confirma se usuário quer fazer logout"""
         if any(t is not None and t.isRunning()
-               for t in (self.thread_disparo, self.thread_apagar, self.thread_editar, self.thread_teste,
+               for t in (self.thread_disparo, self.thread_historico, self.thread_teste,
                          self.thread_carregamento)):
             QMessageBox.warning(self, "Atenção", "Espere a operação em andamento terminar antes de sair.")
             return
@@ -1338,14 +1204,14 @@ class MainWindow(QWidget):
         layout_modelos.addWidget(QLabel("Modelos:"))
 
         self.combo_modelos = QComboBox()
-        self.combo_modelos.setToolTip("Escolha um modelo para colocar o texto na caixa de mensagem")
+        self.combo_modelos.setToolTip("Escolha um modelo para usar o texto e os anexos dele")
         self.combo_modelos.activated.connect(self.ao_escolher_modelo)  # só quando o usuário escolhe
         layout_modelos.addWidget(self.combo_modelos, 1)
 
         estilo_botao_modelo = "QPushButton { padding: 6px 12px; }"
 
         self.botao_salvar_modelo = QPushButton("💾 Salvar como modelo")
-        self.botao_salvar_modelo.setToolTip("Guarda o texto atual da mensagem como um modelo")
+        self.botao_salvar_modelo.setToolTip("Guarda o texto atual da mensagem e os arquivos anexados como um modelo")
         self.botao_salvar_modelo.setStyleSheet(estilo_botao_modelo)
         self.botao_salvar_modelo.clicked.connect(self.salvar_modelo)
         layout_modelos.addWidget(self.botao_salvar_modelo)
@@ -1398,21 +1264,22 @@ class MainWindow(QWidget):
         # === ANEXAR IMAGENS ===
         layout_anexo = QHBoxLayout()
 
-        self.botao_anexar_imagem = QPushButton("📎 Anexar Imagem(ns)")
-        self.botao_anexar_imagem.clicked.connect(self.anexar_imagens)
-        layout_anexo.addWidget(self.botao_anexar_imagem)
+        self.botao_anexar = QPushButton("📎 Anexar arquivos")
+        self.botao_anexar.setToolTip("Imagens, PDF, Word, planilhas... Fotos vão como foto; o resto, como arquivo")
+        self.botao_anexar.clicked.connect(self.anexar_arquivos)
+        layout_anexo.addWidget(self.botao_anexar)
 
-        self.botao_limpar_imagens = QPushButton("🗑 Remover todas")
-        self.botao_limpar_imagens.clicked.connect(self.limpar_imagens)
-        self.botao_limpar_imagens.setEnabled(False)
-        layout_anexo.addWidget(self.botao_limpar_imagens)
+        self.botao_limpar_anexos = QPushButton("🗑 Remover todos")
+        self.botao_limpar_anexos.clicked.connect(self.limpar_anexos)
+        self.botao_limpar_anexos.setEnabled(False)
+        layout_anexo.addWidget(self.botao_limpar_anexos)
 
         layout.addLayout(layout_anexo)
 
-        self.label_imagens_anexadas = QLabel("Nenhuma imagem anexada")
-        self.label_imagens_anexadas.setWordWrap(True)
-        self.label_imagens_anexadas.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
-        layout.addWidget(self.label_imagens_anexadas)
+        self.label_anexos = QLabel("Nenhum arquivo anexado")
+        self.label_anexos.setWordWrap(True)
+        self.label_anexos.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
+        layout.addWidget(self.label_anexos)
 
         # Miniaturas, numa faixa que rola para o lado quando há muitas
         self.faixa_miniaturas = QScrollArea()
@@ -1465,7 +1332,7 @@ class MainWindow(QWidget):
 
         self.botao_enviar_teste = QPushButton("🧪 Enviar teste para mim")
         self.botao_enviar_teste.setToolTip(
-            "Envia a mensagem (com imagens e formatação) para as suas Mensagens Salvas no Telegram, "
+            "Envia a mensagem (com anexos e formatação) para as suas Mensagens Salvas no Telegram, "
             "como ela chegaria no grupo"
         )
         self.botao_enviar_teste.clicked.connect(self.enviar_teste)
@@ -1633,26 +1500,37 @@ class MainWindow(QWidget):
         self.combo_modelos.blockSignals(True)
         self.combo_modelos.clear()
         self.combo_modelos.addItem("— Escolha um modelo —")
-        self.combo_modelos.addItems([m["nome"] for m in self.modelos])
+        for m in self.modelos:
+            self.combo_modelos.addItem(f"{m['nome']}  📎 {len(m['anexos'])}" if m["anexos"] else m["nome"],
+                                       m["nome"])
         if selecionar:
-            indice = self.combo_modelos.findText(selecionar)
+            indice = self.combo_modelos.findData(selecionar)
             self.combo_modelos.setCurrentIndex(indice if indice >= 0 else 0)
         self.combo_modelos.blockSignals(False)
 
     def ao_escolher_modelo(self, indice):
-        """Coloca o texto do modelo escolhido na caixa de mensagem"""
+        """Coloca na tela o texto e os anexos do modelo escolhido"""
         if indice <= 0:
             return
 
         modelo = self.modelos[indice - 1]
         atual = self.text_mensagem.toPlainText().strip()
 
-        # Não apagar em silêncio um texto que ainda não foi guardado
+        # Os anexos de um modelo escolhido antes saem junto com ele. Os que o usuário anexou só
+        # são trocados se este modelo tiver os seus.
+        proprios = [a for a in self.anexos if not preferencias.eh_anexo_de_modelo(a)]
+
+        # Não apagar em silêncio um texto ou anexo que ainda não foi guardado
+        trocas = []
         if atual and atual != modelo["texto"].strip():
+            trocas.append("o texto atual da mensagem")
+        if modelo["anexos"] and proprios:
+            trocas.append("os arquivos anexados")
+        if trocas:
             resposta = QMessageBox.question(
                 self,
                 "Usar modelo",
-                f"Substituir o texto atual da mensagem pelo modelo \"{modelo['nome']}\"?",
+                f"Substituir {' e '.join(trocas)} pelo modelo \"{modelo['nome']}\"?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
             )
@@ -1661,16 +1539,23 @@ class MainWindow(QWidget):
                 return
 
         self.text_mensagem.setPlainText(modelo["texto"])
+        self.anexos = list(modelo["anexos"] or proprios)
+        self.atualizar_anexos()
         self.adicionar_log(f"📄 Modelo \"{modelo['nome']}\" carregado")
 
     def salvar_modelo(self):
-        """Guarda o texto atual da mensagem como modelo (só o texto; imagens não entram)"""
+        """Guarda como modelo o texto atual da mensagem e uma cópia dos arquivos anexados"""
         texto = self.text_mensagem.toPlainText().strip()
-        if not texto:
-            QMessageBox.warning(self, "Atenção", "Digite o texto da mensagem antes de salvar como modelo.")
+        if not texto and not self.anexos:
+            QMessageBox.warning(self, "Atenção",
+                                "Digite o texto da mensagem ou anexe um arquivo antes de salvar como modelo.")
+            return
+        problema = mensagens.problema_nos_anexos(self.anexos)
+        if problema:
+            QMessageBox.warning(self, "Anexos", problema)
             return
 
-        nome_sugerido = self.combo_modelos.currentText() if self.combo_modelos.currentIndex() > 0 else ""
+        nome_sugerido = self.combo_modelos.currentData() or ""
         nome, ok = QInputDialog.getText(self, "Salvar modelo", "Nome do modelo:", text=nome_sugerido)
         nome = nome.strip()
         if not ok or not nome:
@@ -1681,24 +1566,24 @@ class MainWindow(QWidget):
             resposta = QMessageBox.question(
                 self,
                 "Substituir modelo",
-                f"Já existe um modelo chamado \"{existente['nome']}\". Substituir o texto dele?",
+                f"Já existe um modelo chamado \"{existente['nome']}\". Substituir o texto e os anexos dele?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
             )
             if resposta != QMessageBox.StandardButton.Yes:
                 return
-            existente["texto"] = texto
             nome = existente["nome"]
-        else:
-            self.modelos.append({"nome": nome, "texto": texto})
-            self.modelos.sort(key=lambda m: chave_ordenacao_texto(m["nome"]))
 
         try:
-            preferencias.salvar_modelos(self.modelos)
+            novo = {"nome": nome, "texto": texto, "anexos": preferencias.copiar_anexos_modelo(self.anexos)}
+            modelos = [m for m in self.modelos if m is not existente] + [novo]
+            modelos.sort(key=lambda m: chave_ordenacao_texto(m["nome"]))
+            preferencias.salvar_modelos(modelos)
         except OSError as e:
             QMessageBox.warning(self, "Erro", f"Não foi possível salvar o modelo:\n{e}")
             return
 
+        self.modelos = modelos
         self.recarregar_combo_modelos(selecionar=nome)
         self.adicionar_log(f"💾 Modelo \"{nome}\" salvo")
 
@@ -1751,14 +1636,14 @@ class MainWindow(QWidget):
         texto, _ = markdown.parse(texto)
         # O Telegram conta em unidades UTF-16 (a maioria dos emojis vale 2)
         return (len(texto.encode("utf-16-le")) // 2,
-                self.LIMITE_LEGENDA if self.imagens_anexadas else self.LIMITE_TEXTO)
+                self.LIMITE_LEGENDA if self.anexos else self.LIMITE_TEXTO)
 
     def atualizar_contador(self):
         """Mostra os caracteres usados e avisa quando passa do limite"""
         if hasattr(self, "_timer_preview"):  # não existe ainda durante a montagem da tela
             self._timer_preview.start()  # o preview depende das mesmas coisas que o contador
         n, limite = self.contar_caracteres()
-        texto = f"{n} / {limite} caracteres" + (" (legenda de imagem)" if self.imagens_anexadas else "")
+        texto = f"{n} / {limite} caracteres" + (" (legenda de anexo)" if self.anexos else "")
         cor = estilo.TEXTO_APAGADO
         if n > limite:
             cor = estilo.VERMELHO_TEXTO
@@ -1929,7 +1814,6 @@ class MainWindow(QWidget):
 
     def atualizar_lista_grupos(self):
         """Refaz a lista de grupos conforme a aba atual"""
-        from datetime import datetime
         aba = self.abas_grupos.currentIndex()
         grupos = self.grupos_da_aba_atual()
 
@@ -2186,11 +2070,16 @@ class MainWindow(QWidget):
             self.label_preview_grupo.setText("Exemplo (nenhum grupo selecionado)")
             nome_aluno = "Nome"
 
-        partes = []
-        if self.imagens_anexadas:
-            partes.append(f"📎 {len(self.imagens_anexadas)} imagem(ns)")
+        partes, fotos, arquivos = [], [], []
+        if self.anexos:
+            fotos = [a for a in self.anexos if mensagens.eh_foto(a)]
+            if fotos:
+                partes.append(f"🖼 {len(fotos)} foto(s)")
+            arquivos = [f"📄 {html.escape(os.path.basename(a))}" for a in self.anexos if a not in fotos]
         if template:
             partes.append(telegram_para_html(GroupManager.personalizar_mensagem_grupo(template, nome_aluno)))
+        # O texto acompanha as fotos e os arquivos vêm em seguida; sem fotos, fica embaixo dos arquivos
+        partes = partes + arquivos if fotos else arquivos + partes
         self.label_preview.setText("<br>".join(partes) or "<i>Digite a mensagem para ver o preview</i>")
 
     # =============================================================================
@@ -2198,87 +2087,98 @@ class MainWindow(QWidget):
     # =============================================================================
 
     LADO_MINIATURA = 84
-    IMAGENS_POR_ALBUM = 10  # limite do Telegram
+    LARGURA_CARTAO_ARQUIVO = 170
 
-    def anexar_imagens(self):
-        """Abre diálogo para escolher imagens, que se somam às já anexadas"""
+    def anexar_arquivos(self):
+        """Abre diálogo para escolher arquivos, que se somam aos já anexados"""
         arquivos, _ = QFileDialog.getOpenFileNames(
             self,
-            "Selecionar Imagens",
+            "Selecionar arquivos",
             "",
-            "Imagens (*.png *.jpg *.jpeg *.webp *.bmp *.gif)"
+            "Todos os arquivos (*);;Imagens (*.png *.jpg *.jpeg *.webp *.bmp *.gif);;PDF (*.pdf)"
         )
-        novos = [a for a in arquivos if a not in self.imagens_anexadas]
+        novos = [a for a in arquivos if a not in self.anexos]
         if novos:
             # Sempre uma lista nova: um disparo em andamento usa a anterior
-            self.imagens_anexadas = self.imagens_anexadas + novos
-            self.atualizar_label_imagens()
-            self.adicionar_log(f"📎 {len(novos)} imagem(ns) anexada(s)")
+            self.anexos = self.anexos + novos
+            self.atualizar_anexos()
+            self.adicionar_log(f"📎 {len(novos)} arquivo(s) anexado(s)")
 
-    def remover_imagem(self, caminho):
-        """Remove uma das imagens anexadas"""
-        self.imagens_anexadas = [c for c in self.imagens_anexadas if c != caminho]
-        self.atualizar_label_imagens()
+    def remover_anexo(self, caminho):
+        """Remove um dos arquivos anexados"""
+        self.anexos = [c for c in self.anexos if c != caminho]
+        self.atualizar_anexos()
 
-    def limpar_imagens(self):
-        """Remove as imagens anexadas"""
-        self.imagens_anexadas = []
-        self.atualizar_label_imagens()
-        self.adicionar_log("🗑 Imagens removidas")
+    def limpar_anexos(self):
+        """Remove todos os arquivos anexados"""
+        self.anexos = []
+        self.atualizar_anexos()
+        self.adicionar_log("🗑 Anexos removidos")
 
-    def atualizar_label_imagens(self):
-        """Atualiza as miniaturas e a contagem de imagens anexadas"""
-        self.atualizar_contador()  # com imagem, o limite é o de legenda
-        n = len(self.imagens_anexadas)
-        texto = f"📎 {n} imagem(ns)" if n else "Nenhuma imagem anexada"
-        if n > self.IMAGENS_POR_ALBUM:
-            texto += f" (o Telegram vai dividir em álbuns de até {self.IMAGENS_POR_ALBUM})"
-        self.label_imagens_anexadas.setText(texto)
-        self.botao_limpar_imagens.setEnabled(n > 0)
+    def atualizar_anexos(self):
+        """Atualiza as miniaturas e a contagem de anexos"""
+        self.atualizar_contador()  # com anexo, o limite é o de legenda
+        n = len(self.anexos)
+        texto = f"📎 {n} arquivo(s)" if n else "Nenhum arquivo anexado"
+        if len(mensagens.separar_partes(self.anexos)) > 1:
+            texto += (" • chegam em mais de uma mensagem (o Telegram não junta fotos com arquivos "
+                      f"e aceita até {mensagens.ITENS_POR_ALBUM} por vez)")
+        self.label_anexos.setText(texto)
+        self.botao_limpar_anexos.setEnabled(n > 0)
 
         faixa = QWidget()
         faixa.setProperty("transparente", True)
         layout = QHBoxLayout(faixa)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
-        for caminho in self.imagens_anexadas:
+        for caminho in self.anexos:
             layout.addWidget(self._criar_miniatura(caminho), 0, Qt.AlignmentFlag.AlignTop)
         layout.addStretch(1)
         self.faixa_miniaturas.setWidget(faixa)  # o Qt descarta a faixa anterior
         self.faixa_miniaturas.setVisible(n > 0)
 
     def _criar_miniatura(self, caminho):
-        """Miniatura da imagem com um botão "x" no canto para removê-la"""
+        """Miniatura da imagem (ou cartão com o nome do arquivo) com um botão "x" para remover"""
         lado = self.LADO_MINIATURA
+        largura = lado
+        nome = os.path.basename(caminho)
         miniatura = QLabel()
-        miniatura.setFixedSize(lado, lado)
         miniatura.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        miniatura.setToolTip(os.path.basename(caminho))
+        miniatura.setToolTip(nome)
         miniatura.setStyleSheet(
-            f"QLabel {{ background-color: {estilo.CARD}; border: 1px solid {estilo.BORDA}; border-radius: 8px; }}")
+            f"QLabel {{ background-color: {estilo.CARD}; border: 1px solid {estilo.BORDA}; "
+            "border-radius: 8px; font-size: 12px; }")
 
         # Já lê reduzida, para fotos grandes não pesarem na memória
-        leitor = QImageReader(caminho)
-        leitor.setAutoTransform(True)  # respeita a rotação das fotos de celular
-        tamanho = leitor.size()
-        if tamanho.isValid():
-            leitor.setScaledSize(tamanho.scaled(QSize(lado - 4, lado - 4), Qt.AspectRatioMode.KeepAspectRatio))
-        imagem = leitor.read()
-        if imagem.isNull():
-            miniatura.setText("🖼")
+        imagem = None
+        if caminho.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif")):
+            leitor = QImageReader(caminho)
+            leitor.setAutoTransform(True)  # respeita a rotação das fotos de celular
+            tamanho = leitor.size()
+            if tamanho.isValid():
+                leitor.setScaledSize(
+                    tamanho.scaled(QSize(lado - 4, lado - 4), Qt.AspectRatioMode.KeepAspectRatio))
+            imagem = leitor.read()
+        if imagem is None or imagem.isNull():
+            largura = self.LARGURA_CARTAO_ARQUIVO
+            miniatura.ensurePolished()  # para medir o nome com a fonte do estilo
+            curto = miniatura.fontMetrics().elidedText(nome, Qt.TextElideMode.ElideMiddle, largura - 20)
+            miniatura.setTextFormat(Qt.TextFormat.PlainText)
+            miniatura.setText(f"📄\n{curto}")
         else:
             miniatura.setPixmap(QPixmap.fromImage(imagem))
+        miniatura.setFixedSize(largura, lado)
 
         remover = QPushButton("×", miniatura)
-        remover.setToolTip("Remover esta imagem")
+        remover.setToolTip("Remover este arquivo")
         remover.setCursor(Qt.CursorShape.PointingHandCursor)
         remover.setStyleSheet(
             f"QPushButton {{ background-color: {estilo.VERMELHO}; color: #ffffff; border: none; padding: 0px; "
             "border-radius: 10px; font-size: 14px; min-width: 20px; max-width: 20px; "
             "min-height: 20px; max-height: 20px; }")
-        remover.move(lado - 23, 3)
+        remover.move(largura - 23, 3)
         # Adiado: remover recria as miniaturas, e este botão não pode sumir durante o próprio clique
-        remover.clicked.connect(lambda: QTimer.singleShot(0, lambda: self.remover_imagem(caminho)))
+        remover.clicked.connect(lambda: QTimer.singleShot(0, lambda: self.remover_anexo(caminho)))
         return miniatura
 
     LIMITE_AGENDADAS_POR_GRUPO = 100  # limite do Telegram de mensagens agendadas por conversa
@@ -2352,6 +2252,44 @@ class MainWindow(QWidget):
         caixa.setDefaultButton(QMessageBox.StandardButton.No)
         return caixa.exec() == QMessageBox.StandardButton.Yes
 
+    def _escolher(self, icone, titulo, texto, opcoes):
+        """Pergunta com botões próprios, além de "Voltar" (o padrão).
+        Retorna o texto do botão clicado, ou None se o usuário voltou."""
+        caixa = QMessageBox(icone, titulo, texto, QMessageBox.StandardButton.NoButton, self)
+        caixa.setTextFormat(Qt.TextFormat.PlainText)
+        botoes = [caixa.addButton(opcao, QMessageBox.ButtonRole.ActionRole) for opcao in opcoes]
+        voltar = caixa.addButton("Voltar", QMessageBox.ButtonRole.RejectRole)
+        caixa.setDefaultButton(voltar)
+        caixa.setEscapeButton(voltar)
+        for botao in botoes:  # sem isso, a caixa encolhe os botões e corta os textos
+            botao.ensurePolished()
+            botao.setMinimumWidth(botao.sizeHint().width())
+        caixa.exec()
+        return next((opcao for botao, opcao in zip(botoes, opcoes) if caixa.clickedButton() is botao), None)
+
+    def conferir_repetidos(self, selecionados, mensagem):
+        """Avisa quando algum grupo recebeu esta mesma mensagem há pouco tempo (ou já a tem
+        agendada). Retorna os grupos para os quais enviar ([] = desistiu)."""
+        ids = historico.grupos_com_mensagem(mensagem, self.anexos)
+        novos = [g for g in selecionados if g['id'] not in ids]
+        repetidos = [g for g in selecionados if g['id'] in ids]
+        if not repetidos:
+            return selecionados
+
+        nomes = "\n".join(f"• {g['nome']}" for g in repetidos[:8])
+        if len(repetidos) > 8:
+            nomes += f"\n… e mais {len(repetidos) - 8}"
+        so_novos = f"Só os outros {len(novos)}" if len(novos) > 1 else "Só o outro"
+        todos = "Todos mesmo assim"
+        escolha = self._escolher(
+            QMessageBox.Icon.Warning, "Mensagem repetida",
+            f"{len(repetidos)} de {len(selecionados)} grupo(s) já receberam esta mesma mensagem nos últimos "
+            f"2 dias, ou já estão com ela agendada:\n\n{nomes}\n\nPara quem você quer enviar?",
+            [so_novos, todos] if novos else [todos])
+        if escolha == todos:
+            return selecionados
+        return novos if escolha == so_novos else []
+
     def iniciar_disparo(self):
         """Inicia disparo em grupos (imediato ou agendado via Telegram)"""
         selecionados = self.obter_grupos_selecionados()
@@ -2360,8 +2298,13 @@ class MainWindow(QWidget):
             return
 
         mensagem = self.text_mensagem.toPlainText().strip()
-        if not mensagem and not self.imagens_anexadas:
-            QMessageBox.warning(self, "Atenção", "Digite uma mensagem ou anexe pelo menos uma imagem")
+        if not mensagem and not self.anexos:
+            QMessageBox.warning(self, "Atenção", "Digite uma mensagem ou anexe pelo menos um arquivo")
+            return
+
+        problema = mensagens.problema_nos_anexos(self.anexos)
+        if problema:
+            QMessageBox.warning(self, "Anexos", problema)
             return
 
         caracteres, limite = self.contar_caracteres()
@@ -2369,7 +2312,7 @@ class MainWindow(QWidget):
             resposta = QMessageBox.question(
                 self, "Mensagem muito longa",
                 f"A mensagem tem {caracteres} caracteres e o limite comum do Telegram é {limite}"
-                f"{' para legenda de imagem' if self.imagens_anexadas else ''}.\n\n"
+                f"{' para texto com anexo' if self.anexos else ''}.\n\n"
                 "O envio provavelmente será recusado. Continuar mesmo assim?",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
@@ -2403,6 +2346,10 @@ class MainWindow(QWidget):
         repete = len(datas_locais) > 1
         envios_por_grupo = len(datas_locais) if schedule_dates else 1
 
+        selecionados = self.conferir_repetidos(selecionados, mensagem)
+        if not selecionados:
+            return
+
         # Montar texto de confirmação, com o começo da mensagem para conferência
         trecho = mensagem if len(mensagem) <= 250 else mensagem[:250].rstrip() + "…"
         linhas = trecho.split("\n")
@@ -2412,9 +2359,14 @@ class MainWindow(QWidget):
         total_mensagens = len(selecionados) * envios_por_grupo
         tempo_estimado = MessageController.calcular_tempo_estimado(total_mensagens, INTERVALO_MEDIO)
 
-        info_imagens = ""
-        if self.imagens_anexadas:
-            info_imagens = f"\n📎 {len(self.imagens_anexadas)} imagem(ns) anexada(s)"
+        outros = f"\n• Outros: {resumo['outro']}" if resumo['outro'] else ""
+
+        info_anexos = ""
+        if self.anexos:
+            nomes = [os.path.basename(a) for a in self.anexos]
+            info_anexos = f"\n📎 {len(nomes)} anexo(s): " + ", ".join(nomes[:4])
+            if len(nomes) > 4:
+                info_anexos += f" e mais {len(nomes) - 4}"
 
         if schedule_dates:
             info_repeticao = ""
@@ -2427,20 +2379,21 @@ class MainWindow(QWidget):
                 )
             cabecalho = (
                 f"Deseja AGENDAR o disparo para {len(selecionados)} grupo(s)?\n\n"
-                f"📅 {'Primeiro envio' if repete else 'Data/Hora'}: {data_fmt}{info_repeticao}{info_imagens}\n\n"
+                f"📅 {'Primeiro envio' if repete else 'Data/Hora'}: {data_fmt}{info_repeticao}{info_anexos}\n\n"
                 "⚠️ O Telegram enviará automaticamente no horário — o app pode ser fechado após confirmar.\n"
             )
         else:
-            cabecalho = f"Deseja enviar mensagem para {len(selecionados)} grupo(s)?{info_imagens}\n"
+            cabecalho = f"Deseja enviar mensagem para {len(selecionados)} grupo(s)?{info_anexos}\n"
 
         texto_confirmacao = f"""{cabecalho}
 Mensagem:
-{trecho or "(só imagem, sem texto)"}
+{trecho or "(só anexos, sem texto)"}
 
 Resumo:
 • Administrativos: {resumo['administrativo']}
 • Estratégia: {resumo['estrategia']}
 • Pedagógicos: {resumo['pedagogico']}
+• Redação e Português: {resumo['redacao']}{outros}
 • [AE]: {resumo['ae']}
 • [AR]: {resumo['ar']}
 • [AE + AR]: {resumo['ae_ar']}
@@ -2455,18 +2408,18 @@ Resumo:
         self._params_ultimo_disparo = {
             "mensagem": mensagem,
             "schedule_dates": schedule_dates,
-            "imagens": list(self.imagens_anexadas),
+            "anexos": list(self.anexos),
         }
         self._modo_reenvio = False
 
-        # Iniciar thread passando schedule_dates (None = imediato) e imagens anexadas
+        # Iniciar thread passando schedule_dates (None = imediato) e anexos
         self.thread_disparo = DisparoGruposThread(
             self.telegram_client,
             selecionados,
             mensagem,
             self.loop,
             schedule_dates=schedule_dates,
-            imagens=self.imagens_anexadas
+            anexos=self.anexos
         )
         self._iniciar_thread_disparo()
 
@@ -2515,6 +2468,11 @@ Resumo:
 
         agendado = params["schedule_dates"] is not None
 
+        problema = mensagens.problema_nos_anexos(params["anexos"])
+        if problema:
+            QMessageBox.warning(self, "Anexos", problema)
+            return
+
         # Agendamento: datas que já passaram não podem mais ser agendadas
         if agendado:
             from datetime import datetime, timezone
@@ -2547,7 +2505,7 @@ Resumo:
             params["mensagem"],
             self.loop,
             schedule_dates=params["schedule_dates"],
-            imagens=params["imagens"],
+            anexos=params["anexos"],
             datas_por_grupo={f["grupo"]["id"]: f["datas"] for f in falhas}
         )
         self._iniciar_thread_disparo()
@@ -2619,9 +2577,7 @@ Resumo:
         agendado = thread.schedule_dates[0] is not None
         interrompido = bool(thread.pendentes)
 
-        # O histórico vem primeiro: o registro do último disparo guarda o id dele
         self._registrar_historico(grupos, interrompido)
-        self.registrar_ultimo_disparo()  # IDs enviados (inclusive de disparo cancelado)
         self._modo_reenvio = False
 
         # Quem falhou ou ficou de fora por cancelamento fica disponível para reenvio
@@ -2651,12 +2607,17 @@ Resumo:
     def enviar_teste(self):
         """Envia a mensagem para as Mensagens Salvas do usuário, personalizada como no 1º grupo selecionado"""
         mensagem_template = self.text_mensagem.toPlainText().strip()
-        if not mensagem_template and not self.imagens_anexadas:
-            QMessageBox.warning(self, "Atenção", "Digite uma mensagem ou anexe uma imagem para testar")
+        if not mensagem_template and not self.anexos:
+            QMessageBox.warning(self, "Atenção", "Digite uma mensagem ou anexe um arquivo para testar")
             return
 
         if not self.telegram_client or not self.telegram_client.client:
             QMessageBox.warning(self, "Atenção", "Não há conexão com o Telegram.")
+            return
+
+        problema = mensagens.problema_nos_anexos(self.anexos)
+        if problema:
+            QMessageBox.warning(self, "Anexos", problema)
             return
 
         # Mesmo exemplo do preview: nome do aluno do primeiro grupo selecionado. Fiel ao envio real:
@@ -2669,7 +2630,7 @@ Resumo:
         self.botao_enviar_teste.setText("⏳ Enviando teste...")
 
         self.thread_teste = EnviarTesteThread(
-            self.telegram_client, self.loop, mensagem, list(self.imagens_anexadas)
+            self.telegram_client, self.loop, mensagem, list(self.anexos)
         )
         self.thread_teste.concluido.connect(self.ao_concluir_teste)
         self.thread_teste.start()
@@ -2686,50 +2647,8 @@ Resumo:
             QMessageBox.warning(self, "Erro", f"Não foi possível enviar o teste:\n{erro}")
 
     # =============================================================================
-    # APAGAR ÚLTIMO DISPARO
+    # EDITAR, APAGAR E REAPROVEITAR DISPAROS DO HISTÓRICO
     # =============================================================================
-
-    def registrar_ultimo_disparo(self):
-        """Salva em ultimo_disparo.json (%APPDATA%) os IDs do disparo que acabou de terminar.
-        Se nada foi enviado, mantém o registro anterior."""
-        thread = self.thread_disparo
-        if not thread or not thread.registro:
-            return
-
-        from datetime import datetime
-        agendado = thread.schedule_dates[0] is not None
-        envios = thread.registro
-        data = datetime.now().strftime("%d/%m/%Y %H:%M")
-
-        # Reenvio aos que falharam: soma aos IDs do disparo original, para o botão
-        # "Apagar último disparo" continuar cobrindo o disparo inteiro
-        if self._modo_reenvio:
-            anterior = preferencias.carregar_ultimo_disparo()
-            # Se o original não enviou nada, o registro salvo é de outro disparo: não misturar
-            if anterior and anterior.get("historico_id") == self._id_historico:
-                por_grupo = {e["grupo_id"]: e for e in anterior["envios"]}
-                for novo in thread.registro:
-                    existente = por_grupo.get(novo["grupo_id"])
-                    if existente:
-                        existente["ids"].extend(novo["ids"])
-                        existente.setdefault("ids_edicao", []).extend(novo.get("ids_edicao", []))
-                    else:
-                        anterior["envios"].append(novo)
-                envios = anterior["envios"]
-                data = anterior.get("data", data)
-
-        try:
-            preferencias.salvar_ultimo_disparo({
-                "data": data,
-                "historico_id": self._id_historico,
-                "agendado": agendado,
-                "mensagem": thread.mensagem_template,
-                "com_imagens": bool(thread.imagens),
-                "envios": envios,
-            })
-        except OSError as e:
-            print(f"⚠️ Erro ao salvar último disparo: {e}")
-            self.adicionar_log(f"⚠️ Não foi possível registrar o disparo para exclusão: {e}")
 
     def atualizar_botoes_disparo(self, ocupado=False):
         """Ajusta o que pode ser usado enquanto há disparo, edição ou exclusão em andamento"""
@@ -2737,32 +2656,100 @@ Resumo:
         self.atualizar_botao_reenviar(ocupado)
         self.botao_agendamentos.setEnabled(not ocupado)
 
-    def editar_ultimo_disparo(self):
-        """Pede o novo texto e o aplica às mensagens do último disparo (enviadas ou agendadas)"""
-        ultimo = preferencias.carregar_ultimo_disparo()
-        if not ultimo:
-            self.atualizar_botoes_disparo()
+    def entidades(self):
+        return {g['id']: g['entity'] for g in self.todos_grupos}
+
+    def usar_de_novo(self, disparo):
+        """Traz a mensagem, os anexos e os grupos de um disparo do histórico para a tela"""
+        if not self.todos_grupos:
+            QMessageBox.information(self, "Usar de novo", "Espere a lista de grupos carregar e tente de novo.")
+            return
+        atual = self.text_mensagem.toPlainText().strip()
+        muda_texto = atual and atual != disparo["mensagem"].strip()
+        if (muda_texto or self.anexos or self.ids_selecionados) and not self._confirmar(
+                "Usar de novo", "Substituir a mensagem, os anexos e os grupos marcados agora pelos deste disparo?"):
             return
 
+        disponiveis = {g['id'] for g in self.todos_grupos}
+        pedidos = {g["grupo_id"] for g in disparo["grupos"]}
+        self.anexos = [a for a in disparo.get("anexos", []) if os.path.isfile(a)]
+        self.combo_modelos.setCurrentIndex(0)  # o texto não é mais o do modelo escolhido antes
+        self.text_mensagem.setPlainText(disparo["mensagem"])
+        self.ids_selecionados = pedidos & disponiveis
+        self.radio_imediato.setChecked(True)
+        self.atualizar_anexos()
+        self.abas_grupos.setCurrentIndex(self.ABA_MARCADOS)  # para conferir quem foi marcado
+        self.atualizar_lista_grupos()
+        self.agendar_salvar_preferencias()
+
+        avisos = []
+        if pedidos - disponiveis:
+            avisos.append(f"{len(pedidos - disponiveis)} grupo(s) não estão mais na sua lista e ficaram de fora.")
+        faltam = disparo["imagens"] - len(self.anexos)
+        if faltam > 0:
+            avisos.append(f"{faltam} anexo(s) não foram encontrados no computador. Anexe de novo antes de enviar.")
+        if avisos:
+            QMessageBox.warning(self, "Usar de novo", "\n\n".join(avisos))
+
+    def _executar_no_historico(self, grupos, acao, intervalo, rotulo, ao_concluir):
+        """Roda uma edição ou exclusão em segundo plano, com o andamento na tela principal.
+        "ao_concluir" recebe os ids dos grupos concluídos e grava o resultado no histórico."""
         if not self.telegram_client or not self.telegram_client.client:
             QMessageBox.warning(self, "Atenção", "Não há conexão com o Telegram.")
             return
 
-        envios = ultimo["envios"]
-        agendado = bool(ultimo.get("agendado"))
-        com_imagens = bool(ultimo.get("com_imagens"))
-        n_msgs = sum(len(e.get("ids_edicao") or e["ids"]) for e in envios)
+        def progresso(atual, total):
+            self.progress_bar.setValue(int((atual / total) * 100))
+            self.label_progresso.setText(f"{rotulo}: {atual}/{total} grupo(s)")
+
+        def concluir(feitos, erros):
+            self.botao_iniciar.setEnabled(True)
+            self.atualizar_botoes_disparo(ocupado=False)
+            try:
+                ao_concluir(feitos)
+            except OSError as e:
+                erros = erros + [f"Não foi possível atualizar o histórico: {e}"]
+            texto = f"{rotulo}: {len(feitos)} grupo(s) concluído(s)"
+            if erros:
+                texto += f", {len(erros)} com erro"
+            self.label_progresso.setText(f"{'⚠️' if erros else '✅'} {texto}")
+            self.adicionar_log(texto)
+            if erros:
+                detalhes = "\n".join(f"• {e}" for e in erros[:10])
+                if len(erros) > 10:
+                    detalhes += f"\n… e mais {len(erros) - 10}"
+                QMessageBox.warning(self, "Concluído com erros", f"{texto}:\n\n{detalhes}")
+
+        self.thread_historico = PorGrupoThread(
+            self.telegram_client, self.loop, grupos, self.entidades(), acao, intervalo)
+        self.thread_historico.progresso.connect(progresso)
+        self.thread_historico.concluido.connect(concluir)
+        self.botao_iniciar.setEnabled(False)
+        self.atualizar_botoes_disparo(ocupado=True)
+        self.progress_bar.setValue(0)
+        self.label_progresso.setText(f"{rotulo}...")
+        self.thread_historico.start()
+
+    @staticmethod
+    def _texto_enviado(disparo, grupo, envio):
+        """Texto que o grupo recebeu nesse envio, já com o nome do aluno"""
+        return GroupManager.personalizar_mensagem_grupo(envio.get("texto", disparo["mensagem"]), grupo["aluno"])
+
+    def editar_disparo(self, disparo):
+        """Pede o novo texto e o aplica às mensagens do disparo (enviadas ou agendadas)"""
+        grupos = [g for g in disparo["grupos"] if g["envios"]]
+        envios = [e for g in grupos for e in g["envios"]]
+        pendentes = [e for e in envios if mensagens.esta_pendente(e)]
+        com_anexos = bool(disparo["imagens"])
 
         dialogo = QDialog(self)
-        dialogo.setWindowTitle("Editar último disparo")
+        dialogo.setWindowTitle("Editar disparo")
         dialogo.resize(560, 420)
         layout = QVBoxLayout(dialogo)
-
-        quando = "agendado" if agendado else "enviado"
         aviso = QLabel(
-            f"Disparo {quando} em {ultimo.get('data', '?')}: {len(envios)} grupo(s), "
-            f"{n_msgs} mensagem(ns).\n"
-            f"O novo texto substitui {'a legenda' if com_imagens else 'o texto'} em todas elas. "
+            f"{len(grupos)} grupo(s), {len(envios)} envio(s)"
+            + (f", sendo {len(pendentes)} ainda agendado(s)" if pendentes else "") + ".\n"
+            f"O novo texto substitui {'o texto que acompanha os anexos' if com_anexos else 'o atual'}. "
             "{nome} continua valendo, e a formatação (**negrito**, __itálico__) também."
         )
         aviso.setWordWrap(True)
@@ -2770,12 +2757,16 @@ Resumo:
 
         caixa = QTextEdit()
         caixa.setAcceptRichText(False)
-        caixa.setPlainText(ultimo.get("mensagem", ""))
+        caixa.setPlainText(disparo["mensagem"])
         layout.addWidget(caixa, 1)
 
-        if not agendado:
-            nota = QLabel("Obs.: o Telegram pode recusar a edição de mensagens muito antigas; "
-                          "os grupos com erro ficam listados no final.")
+        # Disparo repetido em que parte das datas já passou: normalmente só as próximas interessam
+        check_enviadas = QCheckBox("Editar também as mensagens que já foram enviadas")
+        check_enviadas.setVisible(0 < len(pendentes) < len(envios))
+        layout.addWidget(check_enviadas)
+        if len(pendentes) < len(envios):
+            nota = QLabel("Obs.: o Telegram recusa a edição de mensagens enviadas há mais tempo (em geral, "
+                          "2 dias). Os grupos com erro são listados no final.")
             nota.setWordWrap(True)
             nota.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
             layout.addWidget(nota)
@@ -2795,170 +2786,94 @@ Resumo:
             return
 
         novo_texto = caixa.toPlainText().strip()
-        if not novo_texto and not com_imagens:
+        if not novo_texto and not com_anexos:
             QMessageBox.warning(self, "Atenção", "A mensagem não pode ficar vazia.")
             return
-        if novo_texto == ultimo.get("mensagem", "").strip():
-            QMessageBox.information(self, "Editar último disparo", "O texto não foi alterado.")
+
+        so_pendentes = bool(pendentes) and not check_enviadas.isChecked()
+        texto_antigo = disparo["mensagem"]
+        alvos = {id(e) for e in envios if (mensagens.esta_pendente(e) or not so_pendentes)
+                 and e.get("texto", texto_antigo).strip() != novo_texto}
+        if not alvos:
+            QMessageBox.information(self, "Editar disparo", "O texto não foi alterado.")
+            return
+        editados = set()
+
+        async def acao(client, entity, grupo):
+            for envio in grupo["envios"]:
+                if id(envio) not in alvos:
+                    continue
+                await mensagens.editar_envio(
+                    client, entity, envio, self._texto_enviado(disparo, grupo, envio),
+                    GroupManager.personalizar_mensagem_grupo(novo_texto, grupo["aluno"]))
+                editados.add(id(envio))
+                await asyncio.sleep(0.3)
+
+        def ao_concluir(feitos):
+            if not editados:
+                return
+            # O histórico passa a mostrar o texto novo; quem ficou com outro guarda o seu
+            for envio in envios:
+                atual = novo_texto if id(envio) in editados else envio.get("texto", texto_antigo)
+                envio.pop("texto", None)
+                if atual != novo_texto:
+                    envio["texto"] = atual
+            historico.atualizar_grupos(
+                disparo["id"], grupos,
+                f"texto editado em {len(feitos)} grupo(s). Texto anterior: {texto_antigo}", novo_texto)
+
+        self._executar_no_historico([g for g in grupos if any(id(e) in alvos for e in g["envios"])],
+                                    acao, (INTERVALO_MIN, INTERVALO_MAX), "Edição", ao_concluir)
+
+    def apagar_disparo(self, disparo):
+        """Apaga (para todos) as mensagens de um disparo e/ou cancela os agendamentos dele"""
+        grupos = [g for g in disparo["grupos"] if g["envios"]]
+        envios = [e for g in grupos for e in g["envios"]]
+        n_pendentes = sum(1 for e in envios if mensagens.esta_pendente(e))
+        n_enviados = len(envios) - n_pendentes
+        aviso_apagar = ("⚠️ As mensagens já enviadas serão apagadas PARA TODOS os participantes dos grupos. "
+                        "Não dá para desfazer.")
+
+        so_pendentes = not n_enviados
+        if n_pendentes and n_enviados:
+            so_agendados, tudo = "Só cancelar os agendados", "Cancelar e apagar tudo"
+            escolha = self._escolher(
+                QMessageBox.Icon.Question, "Apagar disparo",
+                f"Este disparo tem {n_pendentes} envio(s) ainda agendado(s) e {n_enviados} já feito(s), em "
+                f"{len(grupos)} grupo(s).\n\nSe escolher apagar tudo:\n{aviso_apagar}", [so_agendados, tudo])
+            if escolha is None:
+                return
+            so_pendentes = escolha == so_agendados
+        elif n_pendentes:
+            if not self._confirmar("Cancelar agendamentos",
+                                   f"Cancelar {n_pendentes} envio(s) agendado(s) em {len(grupos)} grupo(s)?\n\n"
+                                   "Eles não serão mais enviados. Não dá para desfazer."):
+                return
+        elif not self._confirmar("Apagar disparo",
+                                 f"Apagar {n_enviados} envio(s) em {len(grupos)} grupo(s)?\n\n{aviso_apagar}"):
             return
 
-        entidades = {g['id']: g['entity'] for g in self.todos_grupos}
-        # O nome vem do próprio registro: a lista de grupos pode ainda não ter carregado
-        nomes_alunos = {
-            e['grupo_id']: e.get('nome_aluno', GroupManager.extrair_nome_aluno(e['grupo_nome']))
-            for e in envios
-        }
+        if so_pendentes:
+            grupos = [g for g in grupos if any(map(mensagens.esta_pendente, g["envios"]))]
+        removidos = []
 
-        self._ultimo_em_edicao = ultimo
-        self._texto_em_edicao = novo_texto
-        self.thread_editar = EditarDisparoThread(
-            self.telegram_client, self.loop, envios, agendado, entidades, nomes_alunos, novo_texto
-        )
-        self.thread_editar.progresso.connect(self.ao_progresso_editar)
-        self.thread_editar.concluido.connect(self.ao_concluir_editar)
+        async def acao(client, entity, grupo):
+            for envio in list(grupo["envios"]):
+                # Se a hora do agendamento chegou agora, não apaga o que o usuário só queria cancelar
+                if so_pendentes and not mensagens.esta_pendente(envio):
+                    continue
+                await mensagens.apagar_envio(client, entity, envio, self._texto_enviado(disparo, grupo, envio))
+                historico.remover_envio(grupo, envio)
+                removidos.append(envio)
+                await asyncio.sleep(0.3)
 
-        self.botao_iniciar.setEnabled(False)
-        self.atualizar_botoes_disparo(ocupado=True)
-        self.progress_bar.setValue(0)
-        self.label_progresso.setText("✏️ Editando mensagens...")
-        self.adicionar_log(f"✏️ Editando último disparo: {len(envios)} grupo(s), {n_msgs} mensagem(ns)")
-        self.thread_editar.start()
+        def ao_concluir(feitos):
+            if removidos:
+                o_que = "agendamentos cancelados" if so_pendentes else "mensagens apagadas"
+                historico.atualizar_grupos(disparo["id"], grupos, f"{o_que} em {len(feitos)} grupo(s)")
 
-    def ao_progresso_editar(self, atual, total):
-        self.progress_bar.setValue(int((atual / total) * 100))
-        self.label_progresso.setText(f"Editando: {atual}/{total} grupo(s)")
-
-    def ao_concluir_editar(self, grupos_ok, erros):
-        """Guarda o novo texto no registro (para a próxima edição partir dele)"""
-        ultimo = self._ultimo_em_edicao or {}
-        if grupos_ok:
-            ultimo["mensagem"] = self._texto_em_edicao
-            try:
-                preferencias.salvar_ultimo_disparo(ultimo)
-            except OSError as e:
-                print(f"⚠️ Erro ao atualizar registro do último disparo: {e}")
-            self._anotar_historico(
-                ultimo, f"texto editado em {len(grupos_ok)} grupo(s) para: {self._texto_em_edicao}")
-
-        self._ultimo_em_edicao = None
-        self._texto_em_edicao = None
-        self.botao_iniciar.setEnabled(True)
-        self.atualizar_botoes_disparo(ocupado=False)
-
-        if erros:
-            self.label_progresso.setText(f"⚠️ Edição concluída com {len(erros)} erro(s)")
-            self.adicionar_log(f"⚠️ Editar disparo: {len(grupos_ok)} grupo(s) ok, {len(erros)} com erro")
-            detalhes = "\n".join(f"• {e}" for e in erros[:10])
-            if len(erros) > 10:
-                detalhes += f"\n… e mais {len(erros) - 10}"
-            QMessageBox.warning(
-                self, "Concluído com erros",
-                f"{len(grupos_ok)} grupo(s) editado(s), {len(erros)} com erro:\n\n{detalhes}"
-            )
-        else:
-            self.progress_bar.setValue(100)
-            self.label_progresso.setText("✅ Último disparo editado")
-            self.adicionar_log(f"✅ Último disparo editado em {len(grupos_ok)} grupo(s)")
-            QMessageBox.information(self, "Concluído", f"Mensagens editadas em {len(grupos_ok)} grupo(s).")
-
-    def apagar_ultimo_disparo(self):
-        """Apaga (para todos) as mensagens do último disparo, ou cancela os agendamentos"""
-        ultimo = preferencias.carregar_ultimo_disparo()
-        if not ultimo:
-            self.atualizar_botoes_disparo()
-            return
-
-        if not self.telegram_client or not self.telegram_client.client:
-            QMessageBox.warning(self, "Atenção", "Não há conexão com o Telegram.")
-            return
-
-        envios = ultimo["envios"]
-        agendado = bool(ultimo.get("agendado"))
-        n_msgs = sum(len(e["ids"]) for e in envios)
-
-        if agendado:
-            texto = (
-                f"Cancelar os agendamentos do disparo de {ultimo.get('data', '?')}?\n\n"
-                f"• {len(envios)} grupo(s), {n_msgs} mensagem(ns) agendada(s)\n\n"
-                "⚠️ Só dá para cancelar o que o Telegram ainda não enviou. "
-                "Mensagens que já saíram no horário agendado NÃO são apagadas por aqui."
-            )
-            titulo = "Cancelar agendamentos"
-        else:
-            texto = (
-                f"Apagar as mensagens do disparo de {ultimo.get('data', '?')}?\n\n"
-                f"• {len(envios)} grupo(s), {n_msgs} mensagem(ns)\n\n"
-                "⚠️ As mensagens serão apagadas PARA TODOS os participantes dos grupos. "
-                "Não dá para desfazer."
-            )
-            titulo = "Apagar último disparo"
-
-        resposta = QMessageBox.question(
-            self, titulo, texto,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-        if resposta != QMessageBox.StandardButton.Yes:
-            return
-
-        self._ultimo_em_apagamento = ultimo
-        entidades = {g['id']: g['entity'] for g in self.todos_grupos}
-
-        self.thread_apagar = ApagarDisparoThread(
-            self.telegram_client, self.loop, envios, agendado, entidades
-        )
-        self.thread_apagar.progresso.connect(self.ao_progresso_apagar)
-        self.thread_apagar.concluido.connect(self.ao_concluir_apagar)
-
-        self.botao_iniciar.setEnabled(False)
-        self.atualizar_botoes_disparo(ocupado=True)
-        self.progress_bar.setValue(0)
-        self.label_progresso.setText("🗑 Apagando mensagens...")
-        self.adicionar_log(f"🗑 Apagando último disparo: {len(envios)} grupo(s), {n_msgs} mensagem(ns)")
-        self.thread_apagar.start()
-
-    def ao_progresso_apagar(self, atual, total):
-        self.progress_bar.setValue(int((atual / total) * 100))
-        self.label_progresso.setText(f"Apagando: {atual}/{total} grupo(s)")
-
-    def ao_concluir_apagar(self, grupos_ok, erros):
-        """Atualiza o registro: o que foi apagado sai, o que falhou fica para nova tentativa"""
-        ultimo = self._ultimo_em_apagamento or {}
-        restantes = [e for e in ultimo.get("envios", []) if e["grupo_id"] not in set(grupos_ok)]
-
-        try:
-            if restantes:
-                ultimo["envios"] = restantes
-                preferencias.salvar_ultimo_disparo(ultimo)
-            else:
-                preferencias.apagar_registro_ultimo_disparo()
-        except OSError as e:
-            print(f"⚠️ Erro ao atualizar registro do último disparo: {e}")
-
-        if grupos_ok:
-            acao = "agendamentos cancelados" if ultimo.get("agendado") else "mensagens apagadas"
-            self._anotar_historico(ultimo, f"{acao} em {len(grupos_ok)} grupo(s)")
-
-        self._ultimo_em_apagamento = None
-        self.botao_iniciar.setEnabled(True)
-        self.atualizar_botoes_disparo(ocupado=False)
-        self.progress_bar.setValue(100 if not erros else self.progress_bar.value())
-
-        if erros:
-            self.label_progresso.setText(f"⚠️ Concluído com {len(erros)} erro(s)")
-            self.adicionar_log(f"⚠️ Apagar disparo: {len(grupos_ok)} grupo(s) ok, {len(erros)} com erro")
-            detalhes = "\n".join(f"• {e}" for e in erros[:10])
-            if len(erros) > 10:
-                detalhes += f"\n… e mais {len(erros) - 10}"
-            QMessageBox.warning(
-                self, "Concluído com erros",
-                f"{len(grupos_ok)} grupo(s) concluído(s), {len(erros)} com erro:\n\n{detalhes}\n\n"
-                "Os grupos com erro continuam registrados: abra o Histórico para tentar outra vez."
-            )
-        else:
-            self.label_progresso.setText("✅ Último disparo apagado")
-            self.adicionar_log(f"✅ Último disparo apagado em {len(grupos_ok)} grupo(s)")
-            QMessageBox.information(self, "Concluído", f"Mensagens apagadas em {len(grupos_ok)} grupo(s).")
+        self._executar_no_historico(grupos, acao, (0.5, 0.5),
+                                    "Cancelamento" if so_pendentes else "Exclusão", ao_concluir)
 
     # =============================================================================
     # HISTÓRICO E AGENDAMENTOS
@@ -2971,27 +2886,20 @@ Resumo:
             if self._modo_reenvio and historico.somar_reenvio(self._id_historico, grupos):
                 return
             self._id_historico = historico.registrar(
-                thread.mensagem_template, len(thread.imagens),
+                thread.mensagem_template, thread.anexos,
                 [d.astimezone().replace(tzinfo=None).isoformat() for d in thread.schedule_dates if d],
                 grupos, cancelado)
         except OSError as e:
             print(f"⚠️ Erro ao salvar histórico: {e}")
             QMessageBox.warning(self, "Histórico", f"Não foi possível gravar o disparo no histórico:\n{e}")
 
-    def _anotar_historico(self, ultimo, texto):
-        try:
-            historico.anotar(ultimo.get("historico_id"), texto)
-        except OSError as e:
-            print(f"⚠️ Erro ao anotar no histórico: {e}")
-
     def abrir_historico(self):
         from ui.dialogos import HistoricoDialog
-        dialogo = HistoricoDialog(self, preferencias.carregar_ultimo_disparo(), self._ocupado)
+        dialogo = HistoricoDialog(self, self.telegram_client, self.loop, self.entidades(), self._ocupado)
         dialogo.exec()
-        if dialogo.acao == "editar":
-            self.editar_ultimo_disparo()
-        elif dialogo.acao == "apagar":
-            self.apagar_ultimo_disparo()
+        acoes = {"reusar": self.usar_de_novo, "editar": self.editar_disparo, "apagar": self.apagar_disparo}
+        if dialogo.acao in acoes:
+            acoes[dialogo.acao](dialogo.disparo)
 
     def abrir_agendamentos(self):
         from ui.dialogos import AgendamentosDialog
@@ -2999,7 +2907,7 @@ Resumo:
             QMessageBox.information(self, "Agendamentos", "Espere a lista de grupos carregar e tente de novo.")
             return
         conhecidos = historico.grupos_com_agendamento()
-        ultimo = preferencias.carregar_ultimo_disparo()  # pode ser anterior ao histórico
+        ultimo = preferencias.carregar_ultimo_disparo()  # da versão 2.0, anterior ao histórico
         if ultimo and ultimo.get("agendado"):
             conhecidos |= {e["grupo_id"] for e in ultimo["envios"]}
         dialogo = AgendamentosDialog(self, self.telegram_client, self.loop, self.todos_grupos, conhecidos)
@@ -3007,23 +2915,11 @@ Resumo:
         dialogo.exec()
 
     def ao_cancelar_agendamentos(self, ids_por_grupo):
-        """Tira do registro do último disparo o que foi cancelado pelo painel de agendamentos"""
+        """Tira do histórico o que foi cancelado pelo painel de agendamentos"""
         try:
             historico.anotar_cancelamentos(ids_por_grupo)
-            ultimo = preferencias.carregar_ultimo_disparo()
-            if ultimo and ultimo.get("agendado"):
-                for envio in ultimo["envios"]:
-                    cancelados = ids_por_grupo.get(envio["grupo_id"], set())
-                    for chave in ("ids", "ids_edicao"):
-                        envio[chave] = [i for i in envio.get(chave, []) if i not in cancelados]
-                ultimo["envios"] = [e for e in ultimo["envios"] if e["ids"]]
-                if ultimo["envios"]:
-                    preferencias.salvar_ultimo_disparo(ultimo)
-                else:
-                    preferencias.apagar_registro_ultimo_disparo()
         except OSError as e:
-            print(f"⚠️ Erro ao atualizar registros após cancelamento: {e}")
-        self.atualizar_botoes_disparo()
+            print(f"⚠️ Erro ao atualizar o histórico após cancelamento: {e}")
 
     def adicionar_log(self, mensagem):
         """Adiciona mensagem ao log"""

@@ -1,6 +1,7 @@
 """
 Janelas auxiliares: resultado do disparo, histórico e agendamentos
 """
+import os
 import asyncio
 from collections import defaultdict
 from datetime import datetime
@@ -12,7 +13,10 @@ from PyQt6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayou
                              QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ui import styles as estilo
+from telegram import mensagens
+from ui.tarefas import PorGrupoThread
 from utils import historico
+from utils.group_manager import GroupManager
 
 ESTILO_TABELA = f"""
     QTableWidget, QTreeWidget {{
@@ -128,23 +132,25 @@ class ResultadoDialog(QDialog):
 
 class HistoricoDialog(QDialog):
     """Lista os disparos já feitos, com a situação de cada grupo, e exporta para Excel.
-    Também é por aqui que se edita ou apaga o último disparo: depois de fechar, "acao" diz
-    o que o usuário escolheu ("editar", "apagar" ou None)."""
+    Também é por aqui que se reaproveita, edita ou apaga um disparo: depois de fechar, "acao" diz
+    o que o usuário escolheu ("reusar", "editar", "apagar" ou None) e "disparo", em qual."""
 
-    def __init__(self, parent, ultimo, ocupado):
+    def __init__(self, parent, telegram_client, loop, entidades, ocupado):
         super().__init__(parent)
+        self.telegram_client = telegram_client
+        self.loop = loop
+        self.entidades = entidades
+        self.ocupado = ocupado
         self.acao = None
+        self.disparo = None
         self.setWindowTitle("Histórico de disparos")
-        self.resize(1080, 680)
+        self.resize(1120, 700)
         self.disparos = historico.carregar()
 
         layout = QVBoxLayout(self)
         titulo = QLabel("Histórico de disparos")
         titulo.setStyleSheet(estilo.STYLE_TITULO)
         layout.addWidget(titulo)
-
-        if ultimo:
-            layout.addWidget(self._criar_cartao_ultimo(ultimo, ocupado))
 
         divisor = QSplitter(Qt.Orientation.Horizontal)
         self.lista = QListWidget()
@@ -153,7 +159,7 @@ class HistoricoDialog(QDialog):
             icone = "📅" if d["agendado_para"] else "✉️"
             aviso = "" if ok == total else "  ⚠️"
             data = datetime.fromisoformat(d["data"]).strftime("%d/%m/%Y %H:%M")
-            trecho = " ".join(d["mensagem"].split()) or "(só imagem)"
+            trecho = " ".join(d["mensagem"].split()) or "(só anexos)"
             trecho = trecho[:45] + "…" if len(trecho) > 45 else trecho
             self.lista.addItem(QListWidgetItem(f"{icone} {data}  •  {ok}/{total} grupo(s){aviso}\n{trecho}"))
         self.lista.currentRowChanged.connect(self._mostrar)
@@ -171,6 +177,7 @@ class HistoricoDialog(QDialog):
         self.texto.setReadOnly(True)
         self.texto.setMaximumHeight(170)
         layout_painel.addWidget(self.texto)
+        layout_painel.addLayout(self._criar_acoes())
         self.tabela = _tabela([], [])
         layout_painel.addWidget(self.tabela, 1)
         divisor.addWidget(self.painel)
@@ -197,41 +204,54 @@ class HistoricoDialog(QDialog):
             self.lista.setCurrentRow(0)
         else:
             self.texto.hide()
+            for botao in self.botoes_acao:
+                botao.hide()
             self.tabela.hide()
 
-    def _criar_cartao_ultimo(self, ultimo, ocupado):
-        """Faixa com o resumo do último disparo e os botões de editar e apagar"""
-        agendado = bool(ultimo.get("agendado"))
-        envios = ultimo["envios"]
-        n_msgs = sum(len(e["ids"]) for e in envios)
-
-        cartao = QWidget()
-        cartao.setObjectName("cartaoUltimo")
-        cartao.setStyleSheet(f"#cartaoUltimo {{ background-color: {estilo.CARD_DESTAQUE}; "
-                             f"border: 1px solid {estilo.BORDA}; border-radius: 10px; }}")
-        linha = QHBoxLayout(cartao)
-        texto = QLabel(f"Último disparo ({'agendado' if agendado else 'enviado'} em {ultimo.get('data', '?')}): "
-                       f"{len(envios)} grupo(s), {n_msgs} mensagem(ns)")
-        texto.setWordWrap(True)
-        linha.addWidget(texto, 1)
-
-        editar = QPushButton("✏️ Editar texto")
-        editar.setProperty("tipo", "suave")
-        editar.clicked.connect(lambda: self._escolher("editar"))
-        apagar = QPushButton("🗑 Cancelar agendamentos" if agendado else "🗑 Apagar mensagens")
-        apagar.setProperty("tipo", "destrutivo")
-        apagar.clicked.connect(lambda: self._escolher("apagar"))
-        for botao in (editar, apagar):
+    def _criar_acoes(self):
+        """Botões que valem para o disparo selecionado na lista"""
+        linha = QHBoxLayout()
+        linha.setSpacing(6)
+        self.botao_reusar = QPushButton("↩ Usar de novo")
+        self.botao_reusar.setToolTip("Traz a mensagem, os anexos e os grupos deste disparo para a tela de envio")
+        self.botao_reusar.clicked.connect(lambda: self._escolher("reusar"))
+        self.botao_viram = QPushButton("👁 Quem visualizou")
+        self.botao_viram.clicked.connect(self._ver_visualizacoes)
+        self.botao_editar = QPushButton("✏️ Editar texto")
+        self.botao_editar.clicked.connect(lambda: self._escolher("editar"))
+        self.botao_apagar = QPushButton("🗑 Apagar")
+        self.botao_apagar.setProperty("tipo", "destrutivo")
+        self.botao_apagar.clicked.connect(lambda: self._escolher("apagar"))
+        self.botoes_acao = (self.botao_reusar, self.botao_viram, self.botao_editar, self.botao_apagar)
+        for botao in self.botoes_acao:
             botao.setAutoDefault(False)
-            botao.setEnabled(not ocupado)
-            if ocupado:
-                botao.setToolTip("Espere a operação em andamento terminar")
+            botao.setStyleSheet("QPushButton { padding: 8px 10px; }")
+            if botao is self.botao_apagar:
+                linha.addStretch(1)  # longe dos outros, para evitar clique errado
             linha.addWidget(botao)
-        return cartao
+        return linha
+
+    def _atualizar_acoes(self, disparo):
+        envios = [e for g in disparo["grupos"] for e in g["envios"]]
+        pendentes = sum(1 for e in envios if mensagens.esta_pendente(e))
+        tem_enviada = pendentes < len(envios)
+        self.botao_viram.setEnabled(tem_enviada)
+        self.botao_viram.setToolTip("O Telegram informa isso em grupos pequenos e por cerca de 7 dias"
+                                    if tem_enviada else "Não há mensagem enviada neste disparo")
+        for botao in (self.botao_editar, self.botao_apagar):
+            botao.setEnabled(bool(envios) and not self.ocupado)
+            botao.setToolTip("Espere a operação em andamento terminar" if self.ocupado else
+                             "" if envios else "Não há mensagens deste disparo no Telegram")
+        self.botao_apagar.setText("🗑 Cancelar envios" if pendentes and not tem_enviada else "🗑 Apagar")
 
     def _escolher(self, acao):
         self.acao = acao
+        self.disparo = self.disparos[self.lista.currentRow()]
         self.accept()
+
+    def _ver_visualizacoes(self):
+        VisualizacoesDialog(self, self.telegram_client, self.loop, self.entidades,
+                            self.disparos[self.lista.currentRow()]).exec()
 
     def _mostrar(self, indice):
         if indice < 0:
@@ -245,12 +265,14 @@ class HistoricoDialog(QDialog):
             linhas.append("Agendado para: " + ", ".join(datas[:6])
                           + (f" e mais {len(datas) - 6}" if len(datas) > 6 else ""))
         if d["imagens"]:
-            linhas.append(f"📎 {d['imagens']} imagem(ns)")
+            nomes = ", ".join(os.path.basename(a) for a in d.get("anexos", []))
+            linhas.append(f"📎 {d['imagens']} anexo(s)" + (f": {nomes}" if nomes else ""))
         if d["cancelado"]:
             linhas.append("⏹ Interrompido antes do fim")
         linhas += [f"📝 {o}" for o in d["observacoes"]]
         self.label_detalhes.setText("\n".join(linhas))
         self.texto.setPlainText(d["mensagem"])
+        self._atualizar_acoes(d)
 
         # Quem não recebeu aparece primeiro
         grupos = sorted(d["grupos"], key=lambda g: g["enviados"] >= g["total"])
@@ -278,6 +300,103 @@ class HistoricoDialog(QDialog):
             QMessageBox.warning(self, "Erro", f"Não foi possível exportar:\n{e}")
         else:
             QMessageBox.information(self, "Exportado", f"Planilha salva em:\n{caminho}")
+
+
+# =============================================================================
+# QUEM VISUALIZOU
+# =============================================================================
+
+class VisualizacoesDialog(QDialog):
+    """Consulta no Telegram quem já viu a mensagem de um disparo, em cada grupo"""
+
+    def __init__(self, parent, telegram_client, loop, entidades, disparo):
+        super().__init__(parent)
+        self.leituras = {}  # {grupo_id: (viram, nao_viram)}
+        self.setWindowTitle("Quem visualizou")
+        self.resize(980, 600)
+
+        layout = QVBoxLayout(self)
+        titulo = QLabel("Quem visualizou")
+        titulo.setStyleSheet(estilo.STYLE_TITULO)
+        layout.addWidget(titulo)
+        self.label_status = QLabel("")
+        self.label_status.setWordWrap(True)
+        layout.addWidget(self.label_status)
+        self.tabela = _tabela([], [])
+        layout.addWidget(self.tabela, 1)
+        self.barra = QProgressBar()
+        self.barra.setTextVisible(False)
+        layout.addWidget(self.barra)
+        nota = QLabel("Você não entra na conta. O Telegram só informa quem viu em grupos pequenos (até cerca "
+                      "de 100 pessoas) e por cerca de 7 dias depois do envio.")
+        nota.setWordWrap(True)
+        nota.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
+        layout.addWidget(nota)
+        botoes = QHBoxLayout()
+        botoes.addStretch(1)
+        fechar = QPushButton("Fechar")
+        fechar.clicked.connect(self.reject)
+        botoes.addWidget(fechar)
+        layout.addLayout(botoes)
+
+        # Em disparos repetidos, vale a última data que já saiu
+        self.grupos = []
+        for g in disparo["grupos"]:
+            enviados = [e for e in g["envios"] if not mensagens.esta_pendente(e)]
+            if enviados:
+                self.grupos.append({**g, "ultimo": dict(max(enviados, key=lambda e: e["data"]))})
+
+        async def acao(client, entity, grupo):
+            envio = grupo["ultimo"]
+            texto = GroupManager.personalizar_mensagem_grupo(
+                envio.get("texto", disparo["mensagem"]), grupo["aluno"])
+            self.leituras[grupo["grupo_id"]] = await mensagens.quem_viu(client, entity, envio, texto)
+
+        self.label_status.setText(f"⏳ Consultando {len(self.grupos)} grupo(s) no Telegram...")
+        self.thread_consulta = PorGrupoThread(telegram_client, loop, self.grupos, entidades, acao, (0.3, 0.6))
+        self.thread_consulta.progresso.connect(self._progresso)
+        self.thread_consulta.concluido.connect(self._mostrar)
+        self.thread_consulta.start()
+
+    def _progresso(self, atual, total):
+        self.barra.setValue(int(atual / total * 100))
+
+    def _mostrar(self, feitos, erros):
+        self.barra.hide()
+        vistos = {gid for gid, (viram, _) in self.leituras.items() if viram}
+        texto = f"👁 Vista por alguém em {len(vistos)} de {len(feitos)} grupo(s) consultado(s)."
+        if erros:
+            texto += f"   ⚠️ {len(erros)} não puderam ser consultados."
+        self.label_status.setText(texto)
+
+        linhas = []
+        for g in sorted(self.grupos, key=lambda g: g["grupo_id"] in vistos):  # quem ninguém viu vem primeiro
+            if g["grupo_id"] not in self.leituras:
+                motivo = self.thread_consulta.motivos.get(g["grupo_id"], "não consultado")
+                linhas.append([g["nome"], "—", f"⚠️ {motivo}"])
+                continue
+            viram, nao_viram = self.leituras[g["grupo_id"]]
+            linhas.append([
+                g["nome"],
+                ", ".join(f"{nome} ({data.strftime('%d/%m %H:%M')})" if data else nome
+                          for nome, data in viram) or "Ninguém ainda",
+                "(lista de participantes indisponível)" if nao_viram is None else ", ".join(nao_viram) or "—",
+            ])
+        nova = _tabela(["Grupo", "Viram", "Ainda não viram"], linhas)
+        nova.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.layout().replaceWidget(self.tabela, nova)
+        self.tabela.deleteLater()
+        self.tabela = nova
+        nova.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)  # nomes em várias linhas
+
+    def reject(self):
+        self.thread_consulta.cancelado = True
+        for sinal in (self.thread_consulta.progresso, self.thread_consulta.concluido):
+            try:
+                sinal.disconnect()
+            except TypeError:
+                pass  # já desconectado
+        super().reject()
 
 
 # =============================================================================
@@ -463,7 +582,7 @@ class AgendamentosDialog(QDialog):
             pai = QTreeWidgetItem([f"📅 {data.strftime('%d/%m/%Y às %H:%M')}  ({len(itens)} grupo(s))", ""])
             pai.setFlags(pai.flags() | marcavel | Qt.ItemFlag.ItemIsAutoTristate)
             for item in itens:
-                texto = " ".join(item["texto"].split()) or "(só imagem)"
+                texto = " ".join(item["texto"].split()) or "(só anexos)"
                 filho = QTreeWidgetItem([item["grupo_nome"], texto])
                 filho.setToolTip(0, item["grupo_nome"])
                 filho.setToolTip(1, item["texto"])
@@ -513,15 +632,16 @@ class AgendamentosDialog(QDialog):
 
         envios = {}
         for m in marcados:
-            envio = envios.setdefault(m["grupo_id"], {"grupo_id": m["grupo_id"],
-                                                      "grupo_nome": m["grupo_nome"], "ids": []})
+            envio = envios.setdefault(m["grupo_id"], {"grupo_id": m["grupo_id"], "nome": m["grupo_nome"],
+                                                      "ids": []})
             envio["ids"].extend(m["ids"])
         self._em_cancelamento = envios
 
-        from ui.main_window import ApagarDisparoThread  # aqui para evitar import circular
-        self.thread_cancelar = ApagarDisparoThread(
-            self.telegram_client, self.loop, list(envios.values()), True,
-            {g["id"]: g["entity"] for g in self.grupos})
+        async def acao(client, entity, grupo):
+            await mensagens.apagar_agendadas(client, entity, grupo["ids"])
+
+        self.thread_cancelar = PorGrupoThread(self.telegram_client, self.loop, list(envios.values()),
+                                              {g["id"]: g["entity"] for g in self.grupos}, acao)
         self.thread_cancelar.progresso.connect(self._progresso)
         self.thread_cancelar.concluido.connect(self._ao_cancelar)
         self.label_status.setText("🗑 Cancelando agendamentos...")

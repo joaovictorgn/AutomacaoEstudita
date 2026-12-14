@@ -6,21 +6,29 @@ Formato: lista de disparos, do mais recente para o mais antigo:
     "id": "20261214182000123456",
     "data": "2026-12-14T18:20:00",
     "cancelado": false,
-    "mensagem": "Olá {nome}! ...",
-    "imagens": 0,
+    "mensagem": "Olá {nome}! ...",                # texto atual (muda quando o disparo é editado)
+    "imagens": 1,                                 # quantidade de anexos (de qualquer tipo)
+    "anexos": ["C:/.../calendario.pdf"],          # não existe nos disparos feitos até a 3.1
     "agendado_para": ["2026-12-20T09:00:00"],     # [] = envio imediato
     "grupos": [
         {"grupo_id": 123, "nome": "Grupo X", "aluno": "Maria",
-         "enviados": 1, "total": 1, "erro": "", "ids": [4501]}
+         "enviados": 1, "total": 1, "erro": "",
+         "envios": [                              # o que ainda existe no Telegram (um por data)
+             {"data": "2026-12-20T09:00:00", "agendado": true, "ids": [4501], "edicao": 4501,
+              "texto": "..."}                     # "texto" só existe se for diferente de "mensagem"
+         ],
+         "apagado": false}                        # true: tudo que havia foi apagado ou cancelado
     ],
     "observacoes": ["14/12/2026 18:40: mensagens apagadas em 10 grupo(s)"]
 }
 """
 import json
 import os
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from config import DATA_DIR
+from utils import preferencias
+from utils.group_manager import GroupManager
 from utils.preferencias import _gravar_json
 
 ARQUIVO_HISTORICO = os.path.join(DATA_DIR, "historico.json")
@@ -32,7 +40,7 @@ def carregar():
     try:
         with open(ARQUIVO_HISTORICO, "r", encoding="utf-8") as f:
             dados = json.load(f)
-        return dados if isinstance(dados, list) else []
+        return [_atualizar_formato(d) for d in dados] if isinstance(dados, list) else []
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as e:
@@ -45,11 +53,31 @@ def carregar():
         return []
 
 
+def _atualizar_formato(disparo):
+    """Até a 3.1, cada grupo tinha só a lista de ids. Separa os ids por envio."""
+    datas = disparo["agendado_para"]
+    for g in disparo["grupos"]:
+        if "envios" in g:
+            continue
+        ids = g.pop("ids", [])
+        n = g["enviados"]
+        if not n or len(ids) % n:
+            n = 1 if ids else 0
+        por_envio = len(ids) // n if n else 0
+        g["envios"] = [
+            {"data": datas[k] if k < len(datas) else disparo["data"], "agendado": bool(datas),
+             "ids": ids[k * por_envio:(k + 1) * por_envio], "edicao": ids[k * por_envio]}
+            for k in range(n)
+        ]
+        g["apagado"] = False
+    return disparo
+
+
 def _salvar(disparos):
     _gravar_json(ARQUIVO_HISTORICO, disparos[:LIMITE_DISPAROS])
 
 
-def registrar(mensagem, n_imagens, agendado_para, grupos, cancelado):
+def registrar(mensagem, anexos, agendado_para, grupos, cancelado):
     """Acrescenta um disparo e retorna o id dele"""
     agora = datetime.now()
     disparo = {
@@ -57,7 +85,8 @@ def registrar(mensagem, n_imagens, agendado_para, grupos, cancelado):
         "data": agora.isoformat(timespec="seconds"),
         "cancelado": cancelado,
         "mensagem": mensagem,
-        "imagens": n_imagens,
+        "imagens": len(anexos),
+        "anexos": list(anexos),
         "agendado_para": agendado_para,
         "grupos": grupos,
         "observacoes": [],
@@ -78,31 +107,49 @@ def somar_reenvio(id_disparo, grupos):
         if original:
             original["enviados"] += novo["enviados"]
             original["erro"] = novo["erro"]
-            original["ids"].extend(novo["ids"])
+            original["envios"].extend(novo["envios"])
+            original["apagado"] = original["apagado"] and not novo["envios"]
     disparo["observacoes"].append(f"{_agora()}: reenvio para {len(grupos)} grupo(s)")
     _salvar(disparos)
     return True
 
 
-def anotar(id_disparo, texto):
-    """Acrescenta uma observação a um disparo (editado, apagado...)"""
+def atualizar_grupos(id_disparo, grupos, observacao, mensagem=None):
+    """Grava os grupos alterados por uma edição ou exclusão (e o novo texto, se mudou)"""
     disparos = carregar()
-    for d in disparos:
-        if d["id"] == id_disparo:
-            d["observacoes"].append(f"{_agora()}: {texto}")
-            _salvar(disparos)
-            return
+    disparo = next((d for d in disparos if d["id"] == id_disparo), None)
+    if disparo is None:
+        return
+    novos = {g["grupo_id"]: g for g in grupos}
+    disparo["grupos"] = [novos.get(g["grupo_id"], g) for g in disparo["grupos"]]
+    if mensagem is not None:
+        disparo["mensagem"] = mensagem
+    disparo["observacoes"].append(f"{_agora()}: {observacao}")
+    _salvar(disparos)
+
+
+def remover_envio(grupo, envio):
+    """Tira do grupo um envio que não existe mais no Telegram"""
+    grupo["envios"].remove(envio)
+    grupo["apagado"] = not grupo["envios"]
 
 
 def anotar_cancelamentos(ids_por_grupo):
-    """Anota, nos disparos agendados, os agendamentos cancelados. ids_por_grupo: {grupo_id: set(ids)}"""
+    """Tira do histórico os agendamentos cancelados no painel. ids_por_grupo: {grupo_id: set(ids)}"""
     disparos = carregar()
-    agora = datetime.now().isoformat()
     alterou = False
     for d in disparos:
-        if not d["agendado_para"] or max(d["agendado_para"]) < agora:
-            continue
-        n = sum(1 for g in d["grupos"] if ids_por_grupo.get(g["grupo_id"], set()) & set(g["ids"]))
+        n = 0
+        for g in d["grupos"]:
+            cancelados = ids_por_grupo.get(g["grupo_id"], set())
+            atingidos = [e for e in g["envios"] if _pendente(e) and cancelados & set(e["ids"])]
+            for e in atingidos:
+                e["ids"] = [i for i in e["ids"] if i not in cancelados]
+                if not e["ids"]:
+                    remover_envio(g, e)
+                elif e["edicao"] not in e["ids"]:
+                    e["edicao"] = e["ids"][0]
+            n += bool(atingidos)
         if n:
             d["observacoes"].append(f"{_agora()}: agendamentos cancelados em {n} grupo(s)")
             alterou = True
@@ -110,11 +157,81 @@ def anotar_cancelamentos(ids_por_grupo):
         _salvar(disparos)
 
 
+def _pendente(envio):
+    return envio["agendado"] and datetime.fromisoformat(envio["data"]) > datetime.now()
+
+
 def grupos_com_agendamento():
     """Ids dos grupos que têm, pelo histórico, agendamentos futuros"""
-    agora = datetime.now().isoformat()
-    return {g["grupo_id"] for d in carregar() if d["agendado_para"] and max(d["agendado_para"]) >= agora
-            for g in d["grupos"] if g["enviados"]}
+    return {g["grupo_id"] for d in carregar() for g in d["grupos"] if any(map(_pendente, g["envios"]))}
+
+
+def grupos_com_mensagem(mensagem, anexos, horas=48):
+    """
+    Grupos que receberam esta mesma mensagem (texto e anexos) há poucas horas, ou que já a têm
+    agendada. O que foi apagado ou cancelado não conta.
+    """
+    texto = _comparavel(mensagem)
+    nomes = sorted(os.path.basename(a) for a in anexos)
+    limite = datetime.now() - timedelta(hours=horas)
+    repetidos = set()
+    for d in carregar():
+        if "anexos" in d:
+            mesmos_anexos = sorted(os.path.basename(a) for a in d["anexos"]) == nomes
+        else:
+            mesmos_anexos = d["imagens"] == len(nomes)
+        # Sem texto nem nome dos anexos (disparo antigo, só de imagem) não há como comparar
+        if not mesmos_anexos or (not texto and "anexos" not in d):
+            continue
+        for g in d["grupos"]:
+            if any(datetime.fromisoformat(e["data"]) >= limite
+                   and _comparavel(e.get("texto", d["mensagem"])) == texto for e in g["envios"]):
+                repetidos.add(g["grupo_id"])
+    return repetidos
+
+
+def _comparavel(texto):
+    return " ".join(texto.split())
+
+
+def importar_ultimo_disparo():
+    """Até a 3.1, só o último disparo podia ser editado ou apagado, e ficava num arquivo à parte.
+    Passa o que há nele para o histórico (uma única vez)."""
+    ultimo = preferencias.carregar_ultimo_disparo()
+    if not ultimo:
+        return
+    disparos = carregar()
+    disparo = next((d for d in disparos if d["id"] == ultimo.get("historico_id")), None)
+    por_grupo = {e["grupo_id"]: set(e["ids"]) for e in ultimo["envios"]}
+    if disparo:
+        # O arquivo antigo já não tinha o que foi apagado ou cancelado
+        for g in disparo["grupos"]:
+            restantes = por_grupo.get(g["grupo_id"], set())
+            for e in list(g["envios"]):
+                if not restantes & set(e["ids"]):
+                    remover_envio(g, e)
+        disparo["mensagem"] = ultimo.get("mensagem", disparo["mensagem"])
+    elif ultimo.get("agendado"):
+        return  # da 2.0, sem as datas: continua disponível no painel de agendamentos
+    else:
+        try:
+            data = datetime.strptime(ultimo.get("data", ""), "%d/%m/%Y %H:%M").isoformat()
+        except ValueError:
+            data = datetime.now().isoformat(timespec="seconds")
+        disparos.append({
+            "id": f"importado-{data}", "data": data, "cancelado": False,
+            "mensagem": ultimo.get("mensagem", ""), "imagens": int(bool(ultimo.get("com_imagens"))),
+            "agendado_para": [], "observacoes": [],
+            "grupos": [{"grupo_id": e["grupo_id"], "nome": e["grupo_nome"],
+                        "aluno": e.get("nome_aluno") or GroupManager.extrair_nome_aluno(e["grupo_nome"]),
+                        "enviados": 1, "total": 1, "erro": "", "apagado": False,
+                        "envios": [{"data": data, "agendado": False, "ids": e["ids"],
+                                    "edicao": (e.get("ids_edicao") or e["ids"])[0]}]}
+                       for e in ultimo["envios"] if e["ids"]],
+        })
+        disparos.sort(key=lambda d: d["data"], reverse=True)
+    _salvar(disparos)
+    preferencias.apagar_registro_ultimo_disparo()
 
 
 def _agora():
@@ -123,6 +240,8 @@ def _agora():
 
 def situacao(grupo, agendado):
     """Texto da situação de um grupo num disparo"""
+    if grupo.get("apagado"):
+        return "Cancelado" if agendado else "Apagado"
     if grupo["enviados"] >= grupo["total"]:
         return "Agendado" if agendado else "Recebeu"
     if grupo["enviados"]:
@@ -145,7 +264,7 @@ def exportar_excel(disparos, caminho):
     aba = livro.active
     aba.title = "Disparos"
     colunas = [("Data do disparo", 18), ("Tipo", 11), ("Agendado para", 28), ("Grupo", 45), ("Aluno", 16),
-               ("Situação", 18), ("Motivo da falha", 35), ("Mensagem", 60), ("Imagens", 9),
+               ("Situação", 18), ("Motivo da falha", 35), ("Mensagem", 60), ("Anexos", 9),
                ("Observações", 45)]
     aba.append([nome for nome, _ in colunas])
     for i, (_, largura) in enumerate(colunas):

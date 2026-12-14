@@ -1,2 +1,5 @@
-- O app avisa quando há uma versão nova e leva ao download.
-- O número da versão aparece no título da janela.
+- Anexe PDF, Word, planilhas e outros arquivos, além de imagens.
+- O app avisa quando um grupo já recebeu a mesma mensagem nos últimos 2 dias ou já está com ela agendada.
+- No Histórico, use um disparo de novo, edite ou apague qualquer um (não só o último) e veja quem visualizou.
+- Os modelos guardam também os anexos.
+- A confirmação de envio mostra os grupos de Redação e Português.

@@ -10,12 +10,13 @@ Formato do arquivo:
     "rascunho_mensagem": "texto que estava na caixa de mensagem"
 }
 
-Também neste módulo: último disparo (ultimo_disparo.json) e modelos de mensagem
-(modelos.json), na mesma pasta.
+Também neste módulo: modelos de mensagem (modelos.json), na mesma pasta.
 """
 import copy
 import json
 import os
+import shutil
+import uuid
 
 from config import DATA_DIR
 
@@ -66,20 +67,8 @@ def salvar(prefs):
 
 
 # =============================================================================
-# ÚLTIMO DISPARO (IDs das mensagens enviadas, para poder apagá-las depois)
+# ÚLTIMO DISPARO (arquivo das versões até a 3.1; hoje tudo fica no histórico)
 # =============================================================================
-# Formato de ultimo_disparo.json:
-# {
-#     "data": "11/12/2026 18:20",
-#     "agendado": false,
-#     "mensagem": "Olá {nome}! ...",      # modelo digitado (usado para editar o disparo)
-#     "com_imagens": false,               # True: a mensagem é legenda de imagem(ns)
-#     "envios": [
-#         {"grupo_id": 123, "grupo_nome": "Grupo X",
-#          "ids": [4501, 4502],           # todas as mensagens (apagar)
-#          "ids_edicao": [4501]}          # as que levam o texto/legenda (editar)
-#     ]
-# }
 ARQUIVO_ULTIMO_DISPARO = os.path.join(PASTA_DATA, "ultimo_disparo.json")
 
 
@@ -99,11 +88,6 @@ def carregar_ultimo_disparo():
         return None
 
 
-def salvar_ultimo_disparo(dados):
-    """Grava o último disparo (substitui o anterior)."""
-    _gravar_json(ARQUIVO_ULTIMO_DISPARO, dados)
-
-
 def apagar_registro_ultimo_disparo():
     """Remove o registro do último disparo."""
     try:
@@ -117,23 +101,32 @@ def apagar_registro_ultimo_disparo():
 # =============================================================================
 # Formato de modelos.json:
 # [
-#     {"nome": "Lembrete semanal", "texto": "Olá {nome}! **Lembrete:** ..."}
+#     {"nome": "Lembrete semanal", "texto": "Olá {nome}! **Lembrete:** ...",
+#      "anexos": ["3f2a.../0/calendario.pdf"]}      # dentro de anexos_modelos/
 # ]
+# Os anexos são copiados para a pasta de dados: o modelo continua valendo mesmo que o arquivo
+# original seja movido ou apagado.
 ARQUIVO_MODELOS = os.path.join(PASTA_DATA, "modelos.json")
+PASTA_ANEXOS_MODELOS = os.path.join(PASTA_DATA, "anexos_modelos")
 
 
 def carregar_modelos():
-    """Lista de modelos salvos ([] se não houver ou se o arquivo estiver inválido)."""
+    """Lista de modelos salvos ([] se não houver ou se o arquivo estiver inválido).
+    Em memória, "anexos" traz os caminhos completos."""
     try:
         with open(ARQUIVO_MODELOS, "r", encoding="utf-8") as f:
             dados = json.load(f)
         if not isinstance(dados, list):
             return []
-        return [
-            {"nome": m["nome"], "texto": m["texto"]}
-            for m in dados
-            if isinstance(m, dict) and isinstance(m.get("nome"), str) and isinstance(m.get("texto"), str)
-        ]
+        modelos = []
+        for m in dados:
+            if isinstance(m, dict) and isinstance(m.get("nome"), str) and isinstance(m.get("texto"), str):
+                anexos = m.get("anexos")
+                anexos = [a for a in anexos if isinstance(a, str)] if isinstance(anexos, list) else []
+                modelos.append({"nome": m["nome"], "texto": m["texto"],
+                                "anexos": [os.path.join(PASTA_ANEXOS_MODELOS, *a.split("/")) for a in anexos]})
+        _limpar_anexos_sem_modelo(modelos)
+        return modelos
     except FileNotFoundError:
         return []
     except (OSError, ValueError) as e:
@@ -143,4 +136,44 @@ def carregar_modelos():
 
 def salvar_modelos(modelos):
     """Grava a lista de modelos."""
-    _gravar_json(ARQUIVO_MODELOS, modelos)
+    _gravar_json(ARQUIVO_MODELOS, [
+        {"nome": m["nome"], "texto": m["texto"],
+         "anexos": [os.path.relpath(a, PASTA_ANEXOS_MODELOS).replace(os.sep, "/") for a in m["anexos"]]}
+        for m in modelos
+    ])
+
+
+def copiar_anexos_modelo(caminhos):
+    """Copia os anexos para uma pasta nova do modelo e retorna os caminhos das cópias"""
+    if not caminhos:
+        return []
+    pasta = os.path.join(PASTA_ANEXOS_MODELOS, uuid.uuid4().hex)
+    copias = []
+    try:
+        for i, caminho in enumerate(caminhos):
+            destino = os.path.join(pasta, str(i), os.path.basename(caminho))  # mantém o nome do arquivo
+            os.makedirs(os.path.dirname(destino))
+            shutil.copyfile(caminho, destino)
+            copias.append(destino)
+    except OSError:
+        shutil.rmtree(pasta, ignore_errors=True)
+        raise
+    return copias
+
+
+def eh_anexo_de_modelo(caminho):
+    return os.path.normcase(os.path.abspath(caminho)).startswith(
+        os.path.normcase(os.path.abspath(PASTA_ANEXOS_MODELOS)) + os.sep)
+
+
+def _limpar_anexos_sem_modelo(modelos):
+    """Apaga as cópias de modelos excluídos ou substituídos. Só ao abrir o app: durante o uso,
+    elas ainda podem estar anexadas à mensagem ou num disparo em andamento."""
+    em_uso = {os.path.relpath(a, PASTA_ANEXOS_MODELOS).split(os.sep)[0] for m in modelos for a in m["anexos"]}
+    try:
+        pastas = os.listdir(PASTA_ANEXOS_MODELOS)
+    except OSError:
+        return
+    for nome in pastas:
+        if nome not in em_uso:
+            shutil.rmtree(os.path.join(PASTA_ANEXOS_MODELOS, nome), ignore_errors=True)

@@ -9,7 +9,7 @@ App de disparo e agendamento de mensagens em grupos do Telegram, usado na Escola
 3. Na pasta do programa, execute `pip install -r requirements.txt`.
 4. Abra `AutomacaoEstudita.vbs`.
 
-Login, sessão, modelos e histórico ficam em `%APPDATA%\AutomacaoEstudita`, fora da pasta do programa.
+Login, sessão, modelos (com uma cópia dos anexos) e histórico ficam em `%APPDATA%\AutomacaoEstudita`, fora da pasta do programa.
 
 ## Publicar uma versão
 
