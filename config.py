@@ -8,7 +8,7 @@ import shutil
 import sys
 
 # Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.4 = tag v3.4)
-VERSAO = "3.8"
+VERSAO = "3.9"
 REPOSITORIO = "joaovictorgn/AutomacaoEstudita"  # onde o app procura atualizações
 
 # True no app instalado (AutomacaoEstudita.exe); False quando roda pelo Python
@@ -131,6 +131,12 @@ def arquivos_de_acesso():
     if INSTALADO:  # as cópias que ficaram na pasta do Python da Store
         arquivos += [os.path.join(pasta, nome) for pasta in _pastas_python_store() for nome in _SESSAO]
     return arquivos
+
+
+def copias_da_sessao():
+    """Cópias da sessão deixadas por versões antigas, fora da pasta de dados do app"""
+    return [c for c in arquivos_de_acesso()
+            if c.endswith(".session") and os.path.normcase(c) != os.path.normcase(SESSION_FILE + ".session")]
 
 
 # Arquivos com os textos, o histórico e as preferências de quem usa o app (não inclui o login)

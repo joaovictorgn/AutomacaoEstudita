@@ -1,7 +1,7 @@
 """
 Janela de login do Telegram
 """
-from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
+from PyQt6.QtWidgets import (QWidget, QPushButton, QVBoxLayout, QHBoxLayout,
                               QLineEdit, QStackedLayout, QGraphicsOpacityEffect, QComboBox)
 from PyQt6.QtGui import QDesktopServices, QFont
 from PyQt6.QtWidgets import QStyle, QStyleOptionComboBox, QStylePainter
@@ -11,6 +11,7 @@ import threading
 import os
 
 from config import WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_TITLE, TRANSITION_DURATION, LOGIN_FILE, SESSION_FILE
+from ui.textos import QLabel
 from utils.icone import identificar_janela
 from utils.login_manager import LoginManager
 from utils import telefone as fone
@@ -317,7 +318,8 @@ class LoginWindow(QWidget):
                 if await asyncio.wait_for(self.telegram_client.esta_autorizado(), self.LIMITE_RESPOSTA):
                     self.login_sucesso.emit()
                     return
-                aviso = "Sua sessão foi encerrada. Entre de novo."
+                aviso = ("O login salvo é de outro usuário do Windows ou de outro computador. Entre de novo."
+                         if self.telegram_client.sessao_ilegivel else "Sua sessão foi encerrada. Entre de novo.")
                 break
             except (ConnectionError, asyncio.TimeoutError) as e:
                 motivo = traduzir_erro(e)

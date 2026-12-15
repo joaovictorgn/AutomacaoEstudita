@@ -1,7 +1,4 @@
-- A barra de cima agora pode ir para a lateral: use o botão ao lado da foto. Os botões ganharam ícones novos. Na lateral, a setinha recolhe a barra e deixa só os ícones. O app lembra a sua escolha.
-- Segurança: ao importar dados, o app confere o arquivo inteiro e recusa o que estiver danificado, inválido ou grande demais.
-- Ao sair da conta, dá para apagar também os modelos, o histórico e o rascunho deste computador.
-- Ao desinstalar, o app avisa se sua conta do Telegram ainda estiver conectada.
-- Atualização automática: o instalador é conferido de novo na hora de abrir.
-- O API Hash fica oculto na tela de login, e a senha não fica guardada depois de entrar.
-- Corrigido: um quadro vazio cobria os detalhes do disparo no Histórico.
+- Segurança: o arquivo que mantém sua conta conectada agora é protegido pelo Windows e só abre no seu usuário, neste computador. Você não precisa entrar de novo nem criar senha.
+- Segurança: os nomes de grupos e pessoas aparecem sempre como texto comum.
+- Segurança: ao importar dados, os disparos do histórico vêm sem a localização dos anexos. Para usar um deles de novo, anexe os arquivos.
+- Ao fechar o app, o botão "Sim" da confirmação agora é amarelo.

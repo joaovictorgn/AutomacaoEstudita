@@ -4,9 +4,10 @@ os ícones). Os botões são os mesmos nas duas posições; só mudam de lugar e
 """
 from PyQt6.QtCore import QEvent, QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QIcon, QPixmap
-from PyQt6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QLabel, QMenu, QPushButton, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QCheckBox, QFrame, QHBoxLayout, QMenu, QPushButton, QVBoxLayout, QWidget
 
 from ui import styles as estilo
+from ui.textos import QLabel
 
 LARGURA = 248
 LARGURA_RECOLHIDA = 76

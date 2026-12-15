@@ -1,12 +1,15 @@
 """
 Cliente Telegram com Telethon
 """
+import threading
+
 from telethon import TelegramClient
 from telethon import errors
 from telethon.errors import SessionPasswordNeededError
-from config import SESSION_FILE
+from config import SESSION_FILE, copias_da_sessao
 from telegram import conexao
 from telegram.mensagens import explicar_erro
+from telegram.sessao import SessaoProtegida, proteger_copias
 from utils import erros
 
 
@@ -47,6 +50,7 @@ class TelegramClientManager:
         self.telefone_atual = None
         self.api_id = None
         self.api_hash = None
+        self.sessao_ilegivel = False  # a sessão salva é de outro usuário do Windows ou computador
         self.monitor = None  # MonitorConexao, criado pela janela principal
         
     async def conectar(self, api_id, api_hash):
@@ -63,8 +67,10 @@ class TelegramClientManager:
         if not self.client:
             # Sem limite de tentativas: com o padrão (5), uma queda de poucos segundos deixava o
             # cliente desconectado até o app ser reaberto
-            self.client = TelegramClient(SESSION_FILE, self.api_id, self.api_hash,
-                                         connection_retries=None)
+            sessao = SessaoProtegida(SESSION_FILE)
+            self.sessao_ilegivel = sessao.ilegivel
+            self.client = TelegramClient(sessao, self.api_id, self.api_hash, connection_retries=None)
+            threading.Thread(target=proteger_copias, args=(copias_da_sessao(),), daemon=True).start()
         if not self.client.is_connected():
             await self.client.connect()
         print("[TelegramClient] Cliente conectado!")
@@ -77,7 +83,7 @@ class TelegramClientManager:
         if not self.api_id or not self.api_hash:
             raise Exception("Cliente não foi inicializado. Faça login primeiro.")
         
-        return TelegramClient(SESSION_FILE, self.api_id, self.api_hash)
+        return TelegramClient(SessaoProtegida(SESSION_FILE), self.api_id, self.api_hash)
         
     async def esta_autorizado(self):
         """Verifica se usuário já está logado"""

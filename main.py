@@ -80,6 +80,13 @@ def testar():
     corretor._carregar()
     if not corretor.pronto or corretor.erros("redação") or not corretor.erros("concerteza"):
         problemas.append("dicionário do corretor ortográfico")
+    from telegram import sessao  # noqa: F401
+    from utils import protecao
+    try:
+        if protecao.decifrar(protecao.cifrar(b"teste")) != b"teste":
+            raise OSError("o conteúdo voltou diferente")
+    except OSError as e:
+        problemas.append(f"proteção da conta pelo Windows ({e})")
     del app
     if problemas:
         print("Falta:", ", ".join(problemas))

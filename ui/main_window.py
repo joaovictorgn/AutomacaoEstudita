@@ -10,9 +10,9 @@ import copy
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
-from PyQt6.QtWidgets import (QBoxLayout, QSystemTrayIcon, QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
+from PyQt6.QtWidgets import (QBoxLayout, QSystemTrayIcon, QWidget, QPushButton, QVBoxLayout, QHBoxLayout,
                               QTextEdit, QLineEdit, QListWidget, QProgressBar,
-                              QTabWidget, QFileDialog, QMessageBox, QComboBox,
+                              QTabWidget, QFileDialog, QComboBox,
                               QListWidgetItem, QCheckBox, QGroupBox, QApplication,
                               QDateTimeEdit, QRadioButton, QButtonGroup, QSizePolicy,
                               QSpinBox, QDateEdit, QInputDialog,
@@ -27,6 +27,7 @@ from controllers.message_controller import MessageController
 from telegram import conexao, mensagens
 from ui import corretor as corretor_ui
 from ui.barra import BarraNavegacao
+from ui.textos import QLabel, QMessageBox
 from ui.tarefas import PorGrupoThread, TarefaThread
 from utils.group_manager import GroupManager
 from utils.icone import icone_app, identificar_janela
@@ -719,21 +720,23 @@ class MainWindow(QWidget):
         print("MainWindow.__init__ FINALIZADO")
         print("=" * 60)
 
+    def _confirmar_fechar(self):
+        caixa = QMessageBox(QMessageBox.Icon.Question, "Confirmar Saída", "Deseja realmente sair?",
+                            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        caixa.setDefaultButton(QMessageBox.StandardButton.No)
+        sim = caixa.button(QMessageBox.StandardButton.Yes)
+        sim.setProperty("tipo", "primario")  # amarelo
+        sim.style().unpolish(sim)  # o estilo já tinha sido aplicado: refaz com a nova propriedade
+        sim.style().polish(sim)
+        return caixa.exec() == QMessageBox.StandardButton.Yes
+
     def closeEvent(self, event):
         """Sobrescrever evento de fechar para adicionar confirmação"""
         if self._fechar_sem_confirmar:
             event.accept()
             return
 
-        reply = QMessageBox.question(
-            self,
-            'Confirmar Saída',
-            'Deseja realmente sair?',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
+        if self._confirmar_fechar():
             print("Usuário confirmou saída")
             self.salvar_preferencias()  # garante que a seleção atual foi gravada
             if self._em_andamento(self.thread_copia):  # não deixa a cópia pela metade
@@ -3093,7 +3096,8 @@ Resumo:
 
         disponiveis = {g['id'] for g in self.todos_grupos}
         pedidos = {g["grupo_id"] for g in disparo["grupos"]}
-        self.anexos = [a for a in disparo.get("anexos", []) if os.path.isfile(a)]
+        # Os disparos importados só trazem o nome dos anexos, sem a pasta
+        self.anexos = [a for a in disparo.get("anexos", []) if os.path.isabs(a) and os.path.isfile(a)]
         self.combo_modelos.setCurrentIndex(0)  # o texto não é mais o do modelo escolhido antes
         self.text_mensagem.setPlainText(disparo["mensagem"])
         self.ids_selecionados = pedidos & disponiveis

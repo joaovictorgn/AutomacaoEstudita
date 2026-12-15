@@ -9,6 +9,7 @@ Formato: lista de disparos, do mais recente para o mais antigo:
     "mensagem": "Olá {nome}! ...",                # texto atual (muda quando o disparo é editado)
     "imagens": 1,                                 # quantidade de anexos (de qualquer tipo)
     "anexos": ["C:/.../calendario.pdf"],          # não existe nos disparos feitos até a 3.1
+                                                  # (nos importados, só o nome do arquivo)
     "agendado_para": ["2026-12-20T09:00:00"],     # [] = envio imediato
     "grupos": [
         {"grupo_id": 123, "nome": "Grupo X", "aluno": "Maria",
@@ -28,6 +29,7 @@ Num envio, "fixada": true marca a mensagem que foi fixada no grupo.
 """
 import copy
 import json
+import ntpath
 import os
 from datetime import datetime, timedelta
 
@@ -87,7 +89,9 @@ def validar(disparo):
             "observacoes": [_tipo(o, str) for o in _tipo(d.get("observacoes", []), list)],
         }
         if "anexos" in d:
-            limpo["anexos"] = [_tipo(a, str) for a in _tipo(d["anexos"], list)]
+            # Só os nomes: com o caminho, um arquivo adulterado faria "Usar de novo" anexar um documento
+            # particular deste computador
+            limpo["anexos"] = [ntpath.basename(_tipo(a, str)) for a in _tipo(d["anexos"], list)]
         for opcao in ("fixar", "sem_previa"):
             if opcao in d:
                 limpo[opcao] = _tipo(d[opcao], bool)

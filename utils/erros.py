@@ -60,7 +60,8 @@ class _Janela(QObject):
 
     def _abrir(self, resumo, detalhes):
         from PyQt6.QtCore import Qt
-        from PyQt6.QtWidgets import QApplication, QMessageBox
+        from PyQt6.QtWidgets import QApplication
+        from ui.textos import QMessageBox
 
         if self._aberta:  # um erro que se repete não abre uma pilha de janelas
             return

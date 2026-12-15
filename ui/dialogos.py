@@ -7,14 +7,15 @@ from collections import defaultdict
 from datetime import datetime
 
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView, QLabel,
-                             QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QProgressBar,
+from PyQt6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
+                             QLineEdit, QListWidget, QListWidgetItem, QProgressBar,
                              QPushButton, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
                              QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ui import styles as estilo
 from telegram import conexao, mensagens
 from ui.tarefas import PorGrupoThread
+from ui.textos import QLabel, QMessageBox, dica
 from utils import historico
 from utils.erros import registrar as registrar_erro
 from utils.group_manager import GroupManager
@@ -57,7 +58,7 @@ def _tabela(colunas, linhas):
     for i, linha in enumerate(linhas):
         for j, valor in enumerate(linha):
             item = QTableWidgetItem(valor)
-            item.setToolTip(valor)
+            item.setToolTip(dica(valor))
             tabela.setItem(i, j, item)
     cabecalho = tabela.horizontalHeader()
     for j in range(len(colunas)):
@@ -751,8 +752,8 @@ class AgendamentosDialog(QDialog):
             for item in itens:
                 texto = " ".join(item["texto"].split()) or "(só anexos)"
                 filho = QTreeWidgetItem([item["grupo_nome"], texto])
-                filho.setToolTip(0, item["grupo_nome"])
-                filho.setToolTip(1, item["texto"])
+                filho.setToolTip(0, dica(item["grupo_nome"]))
+                filho.setToolTip(1, dica(item["texto"]))
                 filho.setFlags(filho.flags() | marcavel)
                 filho.setCheckState(0, Qt.CheckState.Unchecked)
                 filho.setData(0, Qt.ItemDataRole.UserRole, item)
