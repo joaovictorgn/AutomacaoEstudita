@@ -1,10 +1,11 @@
 """
 Janela de login do Telegram
 """
-from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, 
-                              QLineEdit, QStackedLayout, QGraphicsOpacityEffect)
-from PyQt6.QtGui import QFont
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QPropertyAnimation
+from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
+                              QLineEdit, QStackedLayout, QGraphicsOpacityEffect, QComboBox)
+from PyQt6.QtGui import QDesktopServices, QFont
+from PyQt6.QtWidgets import QStyle, QStyleOptionComboBox, QStylePainter
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QPropertyAnimation, QUrl
 import asyncio
 import threading
 import os
@@ -12,9 +13,24 @@ import os
 from config import WINDOW_WIDTH, WINDOW_HEIGHT, WINDOW_TITLE, TRANSITION_DURATION, LOGIN_FILE, SESSION_FILE
 from utils.icone import identificar_janela
 from utils.login_manager import LoginManager
+from utils import telefone as fone
 from telegram import conexao
 from telegram.client import TelegramClientManager, traduzir_erro
 from utils.erros import registrar as registrar_erro
+
+
+class ComboPais(QComboBox):
+    """Lista de países: aberta, mostra "Brasil  +55"; fechada, só o DDI ("+55")"""
+
+    def paintEvent(self, _evento):
+        pintor = QStylePainter(self)
+        opcao = QStyleOptionComboBox()
+        self.initStyleOption(opcao)
+        sigla = self.currentData()
+        if sigla:
+            opcao.currentText = f"+{fone.ddi(sigla)}"
+        pintor.drawComplexControl(QStyle.ComplexControl.CC_ComboBox, opcao)
+        pintor.drawControl(QStyle.ControlElement.CE_ComboBoxLabel, opcao)
 
 
 class LoginWindow(QWidget):
@@ -103,12 +119,38 @@ class LoginWindow(QWidget):
         self.input_api_hash.setPlaceholderText("Seu API Hash")
         self.input_api_hash.setFixedHeight(40)
         
-        self.label_telefone = QLabel("Telefone (+55...):")
-        
+        self.label_telefone = QLabel("Telefone:")
+
+        # País (com o DDI) e o número, formatado enquanto é digitado
+        self.combo_pais = ComboPais()
+        self.combo_pais.setFixedHeight(40)
+        self.combo_pais.setFixedWidth(100)
+        self.combo_pais.setMaxVisibleItems(12)
+        for sigla, nome, ddi in fone.PAISES:
+            self.combo_pais.addItem(f"{nome}  +{ddi}", sigla)
+        self.combo_pais.view().setMinimumWidth(280)
+        self.combo_pais.currentIndexChanged.connect(self._ao_mudar_pais)
+
         self.input_telefone = QLineEdit()
-        self.input_telefone.setPlaceholderText("+5511999999999")
         self.input_telefone.setFixedHeight(40)
+        self.input_telefone.textEdited.connect(self._formatar_telefone)
+        self._telefone_anterior = ""
+
+        linha_telefone = QHBoxLayout()
+        linha_telefone.setSpacing(8)
+        linha_telefone.addWidget(self.combo_pais)
+        linha_telefone.addWidget(self.input_telefone)
+        self._ao_mudar_pais()
         
+        # Página do Telegram onde se criam o API ID e o API Hash
+        self.botao_credenciais = QPushButton("🔑 Pegar API ID e API Hash no site")
+        self.botao_credenciais.setProperty("tipo", "suave")
+        self.botao_credenciais.setFixedHeight(36)
+        self.botao_credenciais.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.botao_credenciais.setToolTip(f"Abre {self.PAGINA_CREDENCIAIS} no navegador. Entre com o seu "
+                                          "telefone, abra \"API development tools\" e copie os dois códigos.")
+        self.botao_credenciais.clicked.connect(self.abrir_pagina_credenciais)
+
         self.botao_enviar_codigo = QPushButton("Login")
         self.botao_enviar_codigo.setFixedHeight(45)
         self.botao_enviar_codigo.setFixedWidth(200)
@@ -117,6 +159,8 @@ class LoginWindow(QWidget):
         # Adicionar widgets ao container
         layout_container.addWidget(self.titulo, alignment=Qt.AlignmentFlag.AlignCenter)
         layout_container.addSpacing(20)
+        layout_container.addWidget(self.botao_credenciais)
+        layout_container.addSpacing(10)
         layout_container.addWidget(self.label_api_id, alignment=Qt.AlignmentFlag.AlignLeft)
         layout_container.addWidget(self.input_api_id)
         layout_container.addSpacing(10)
@@ -124,7 +168,7 @@ class LoginWindow(QWidget):
         layout_container.addWidget(self.input_api_hash)
         layout_container.addSpacing(10)
         layout_container.addWidget(self.label_telefone, alignment=Qt.AlignmentFlag.AlignLeft)
-        layout_container.addWidget(self.input_telefone)
+        layout_container.addLayout(linha_telefone)
         layout_container.addWidget(self.label_status)
         layout_container.addSpacing(20)
         layout_container.addWidget(self.botao_enviar_codigo, alignment=Qt.AlignmentFlag.AlignCenter)
@@ -305,6 +349,79 @@ class LoginWindow(QWidget):
         self._set_label_text("")
         self.trocar_tela_animada(0)
 
+    # =========================================================================
+    # TELEFONE
+    # =========================================================================
+
+    PAGINA_CREDENCIAIS = "https://my.telegram.org/apps"
+
+    def abrir_pagina_credenciais(self):
+        if not QDesktopServices.openUrl(QUrl(self.PAGINA_CREDENCIAIS)):
+            self.label_status.setText(f"Não foi possível abrir o navegador. Acesse {self.PAGINA_CREDENCIAIS}")
+
+    def _sigla_pais(self):
+        return self.combo_pais.currentData() or fone.PADRAO
+
+    def _ao_mudar_pais(self, *_):
+        """Mostra o DDI do país no campo fechado e reformata o número para ele"""
+        sigla = self._sigla_pais()
+        self.combo_pais.setToolTip(f"{self.combo_pais.currentText()}. Clique para escolher outro país; "
+                                   "com a lista aberta, digite o nome do país para achá-lo.")
+        exemplo = {"BR": "11999999999", "US": "2025550123", "PT": "912345678"}
+        self.input_telefone.setPlaceholderText(
+            fone.formatar_nacional(sigla, exemplo.get(sigla, "")) or "Número")
+        self._formatar_telefone(self.input_telefone.text())
+
+    def _formatar_telefone(self, texto):
+        """Formata enquanto a pessoa digita, sem tirar o cursor do lugar"""
+        cursor = self.input_telefone.cursorPosition()
+        com_ddi = texto.lstrip().startswith("+")
+        sigla = fone.separar(texto, padrao=None)[0] if com_ddi else None
+        if sigla:  # número colado ou digitado com o DDI: escolhe o país sozinho
+            digitos = fone.separar(texto)[1]
+            antes = len(digitos)
+            self._mudar_pais(sigla)
+        else:
+            sigla, digitos = self._sigla_pais(), "".join(c for c in texto if c.isdigit())
+            antes = sum(c.isdigit() for c in texto[:cursor])  # dígitos antes do cursor
+            anterior = self._telefone_anterior
+            # Backspace num "(", ")", "-" ou espaço: apaga também o dígito antes dele,
+            # senão a formatação devolveria o símbolo e o cursor ficaria parado
+            if (len(texto) < len(anterior) and len(digitos) == sum(c.isdigit() for c in anterior)
+                    and antes > 0 and cursor < len(anterior) and not anterior[cursor].isdigit()):
+                posicao_digito = [i for i, c in enumerate(texto[:cursor]) if c.isdigit()][-1]
+                texto = texto[:posicao_digito] + texto[posicao_digito + 1:]
+                digitos = "".join(c for c in texto if c.isdigit())
+                antes -= 1
+        novo = fone.formatar_nacional(sigla, digitos)
+        if novo != self.input_telefone.text():
+            self.input_telefone.setText(novo)
+        posicao = 0
+        for i, c in enumerate(novo):  # o cursor fica logo depois do mesmo dígito
+            if antes == 0:
+                break
+            if c.isdigit():
+                antes -= 1
+                posicao = i + 1
+        self.input_telefone.setCursorPosition(posicao if posicao or digitos else len(novo))
+        self._telefone_anterior = novo
+
+    def _mudar_pais(self, sigla):
+        indice = self.combo_pais.findData(sigla)
+        if indice >= 0 and indice != self.combo_pais.currentIndex():
+            self.combo_pais.blockSignals(True)
+            self.combo_pais.setCurrentIndex(indice)
+            self.combo_pais.blockSignals(False)
+            self._ao_mudar_pais()
+
+    def _telefone_completo(self):
+        """"+5511999999999", ou None se o número estiver incompleto"""
+        sigla = self._sigla_pais()
+        digitos = "".join(c for c in self.input_telefone.text() if c.isdigit())
+        if not fone.minimo_digitos(sigla) <= len(digitos) <= fone.maximo_digitos(sigla):
+            return None
+        return fone.internacional(sigla, digitos)
+
     def aplicar_fontes(self):
         """Aplica fontes"""
         fonte_normal = QFont()
@@ -381,7 +498,10 @@ class LoginWindow(QWidget):
             campos_preenchidos.append("API Hash")
         
         if telefone:
-            self.input_telefone.setText(telefone)
+            sigla, digitos = fone.separar(telefone)
+            self._mudar_pais(sigla)
+            self.input_telefone.setText(fone.formatar_nacional(sigla, digitos))
+            self._telefone_anterior = self.input_telefone.text()
             campos_preenchidos.append("Telefone")
 
         if self._entrada_direta:
@@ -429,11 +549,15 @@ class LoginWindow(QWidget):
             self.label_status.setText("O API ID deve ter só números")
             return
 
-        telefone = self.input_telefone.text().strip()
-        
-        if not telefone:
+        if not self.input_telefone.text().strip():
             self.label_status.setText("Digite o telefone")
             print("ERRO: Telefone vazio, abortando")
+            return
+
+        telefone = self._telefone_completo()
+        if not telefone:
+            self.label_status.setText("Telefone incompleto. Confira o DDD e o número."
+                                      if self._sigla_pais() == "BR" else "Confira o número do telefone.")
             return
         
         # NOVO: Salvar todos os dados (API ID, API Hash e Telefone)

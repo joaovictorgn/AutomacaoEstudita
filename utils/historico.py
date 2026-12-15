@@ -19,8 +19,12 @@ Formato: lista de disparos, do mais recente para o mais antigo:
          ],
          "apagado": false}                        # true: tudo que havia foi apagado ou cancelado
     ],
-    "observacoes": ["14/12/2026 18:40: mensagens apagadas em 10 grupo(s)"]
+    "observacoes": ["14/12/2026 18:40: mensagens apagadas em 10 grupo(s)"],
+    "fixar": true,                                # opções do envio (não existem até a 3.5)
+    "sem_previa": false
 }
+Num grupo, "aviso" (opcional) diz o que não deu certo além do envio, como "não foi fixada: ...".
+Num envio, "fixada": true marca a mensagem que foi fixada no grupo.
 """
 import json
 import os
@@ -72,7 +76,7 @@ def _salvar(disparos):
     _gravar_json(ARQUIVO_HISTORICO, disparos[:LIMITE_DISPAROS])
 
 
-def registrar(mensagem, anexos, agendado_para, grupos, cancelado):
+def registrar(mensagem, anexos, agendado_para, grupos, cancelado, fixar=False, sem_previa=False):
     """Acrescenta um disparo e retorna o id dele"""
     agora = datetime.now()
     disparo = {
@@ -85,6 +89,8 @@ def registrar(mensagem, anexos, agendado_para, grupos, cancelado):
         "agendado_para": agendado_para,
         "grupos": grupos,
         "observacoes": [],
+        "fixar": fixar,
+        "sem_previa": sem_previa,
     }
     _salvar([disparo] + carregar())
     return disparo["id"]
@@ -104,6 +110,8 @@ def somar_reenvio(id_disparo, grupos):
             original["erro"] = novo["erro"]
             original["envios"].extend(novo["envios"])
             original["apagado"] = original["apagado"] and not novo["envios"]
+            if "aviso" in novo:
+                original["aviso"] = novo["aviso"]
     disparo["observacoes"].append(f"{_agora()}: reenvio para {len(grupos)} grupo(s)")
     _salvar(disparos)
     return True
@@ -259,7 +267,7 @@ def exportar_excel(disparos, caminho):
     aba = livro.active
     aba.title = "Disparos"
     colunas = [("Data do disparo", 18), ("Tipo", 11), ("Agendado para", 28), ("Grupo", 45), ("Aluno", 16),
-               ("Situação", 18), ("Motivo da falha", 35), ("Mensagem", 60), ("Anexos", 9),
+               ("Situação", 18), ("Motivo da falha / aviso", 35), ("Mensagem", 60), ("Anexos", 9),
                ("Observações", 45)]
     aba.append([nome for nome, _ in colunas])
     for i, (_, largura) in enumerate(colunas):
@@ -271,7 +279,8 @@ def exportar_excel(disparos, caminho):
         datas = ", ".join(datetime.fromisoformat(x).strftime("%d/%m/%Y %H:%M") for x in d["agendado_para"])
         for g in d["grupos"]:
             valores = [datetime.fromisoformat(d["data"]), "Agendado" if agendado else "Imediato", datas,
-                       g["nome"], g["aluno"], situacao(g, agendado), g["erro"], d["mensagem"], d["imagens"],
+                       g["nome"], g["aluno"], situacao(g, agendado), g["erro"] or g.get("aviso", ""),
+                       d["mensagem"], d["imagens"],
                        "\n".join(d["observacoes"])]
             linha = aba.max_row + 1
             for coluna, valor in enumerate(valores, 1):

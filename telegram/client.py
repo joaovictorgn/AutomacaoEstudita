@@ -15,7 +15,7 @@ ERROS_LOGIN = (
     (errors.PhoneCodeInvalidError, "Código incorreto. Confira e tente de novo."),
     (errors.PhoneCodeExpiredError, "O código expirou. Volte e peça um novo."),
     (errors.PasswordHashInvalidError, "Senha incorreta. Tente de novo."),
-    (errors.PhoneNumberInvalidError, "Telefone inválido. Use o formato +5511999999999."),
+    (errors.PhoneNumberInvalidError, "Telefone inválido. Confira o país e o número."),
     (errors.ApiIdInvalidError, "API ID ou API Hash incorretos."),
     (errors.PhoneNumberBannedError, "Este telefone foi bloqueado pelo Telegram."),
     (errors.PhoneNumberFloodError, "Muitas tentativas com este telefone. Espere algumas horas."),

@@ -2,3 +2,4 @@
 PyQt6==6.10.1
 Telethon==1.42.0
 openpyxl==3.1.5
+pyspellchecker==0.9.1

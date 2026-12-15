@@ -117,12 +117,20 @@ class ResultadoDialog(QDialog):
         layout.addWidget(label_resumo)
         if agendado and ok:
             layout.addWidget(QLabel("O Telegram enviará no horário escolhido. Você pode fechar o aplicativo."))
+        nao_fixados = [g for g in ok if g.get("aviso")]
+        if nao_fixados:
+            aviso = QLabel(f"📌 A mensagem chegou, mas não foi fixada em {len(nao_fixados)} grupo(s). "
+                           "O motivo aparece na aba \"Receberam\".")
+            aviso.setWordWrap(True)
+            layout.addWidget(aviso)
 
         abas = QTabWidget()
         abas.addTab(_tabela(["Grupo", "Situação", "Motivo"],
                             [[g["nome"], historico.situacao(g, agendado), g["erro"]] for g in faltaram]),
                     f"{'Não agendados' if agendado else 'Não receberam'} ({len(faltaram)})")
-        abas.addTab(_tabela(["Grupo", "Aluno"], [[g["nome"], g["aluno"]] for g in ok]),
+        colunas = ["Grupo", "Aluno"] + (["Aviso"] if nao_fixados else [])
+        abas.addTab(_tabela(colunas, [[g["nome"], g["aluno"]] + ([g.get("aviso", "")] if nao_fixados else [])
+                                      for g in ok]),
                     f"{'Agendados' if agendado else 'Receberam'} ({len(ok)})")
         abas.setCurrentIndex(0 if faltaram else 1)
         layout.addWidget(abas, 1)
@@ -146,10 +154,16 @@ class ResultadoDialog(QDialog):
 # HISTÓRICO
 # =============================================================================
 
+def _sem_acento(texto):
+    import unicodedata
+    texto = unicodedata.normalize("NFKD", texto or "")
+    return "".join(c for c in texto if not unicodedata.combining(c)).casefold()
+
+
 class HistoricoDialog(QDialog):
     """Lista os disparos já feitos, com a situação de cada grupo, e exporta para Excel.
     Também é por aqui que se reaproveita, edita ou apaga um disparo: depois de fechar, "acao" diz
-    o que o usuário escolheu ("reusar", "editar", "apagar" ou None) e "disparo", em qual."""
+    o que o usuário escolheu ("reusar", "editar", "desafixar", "apagar" ou None) e "disparo", em qual."""
 
     def __init__(self, parent, telegram_client, loop, entidades, ocupado):
         super().__init__(parent)
@@ -169,6 +183,23 @@ class HistoricoDialog(QDialog):
         layout.addWidget(titulo)
 
         divisor = QSplitter(Qt.Orientation.Horizontal)
+        coluna_lista = QWidget()
+        coluna_lista.setProperty("transparente", True)
+        layout_lista = QVBoxLayout(coluna_lista)
+        layout_lista.setContentsMargins(0, 0, 0, 0)
+        self.busca = QLineEdit()
+        self.busca.setPlaceholderText("🔎 Buscar por texto, aluno ou grupo")
+        self.busca.setClearButtonEnabled(True)
+        self.busca.textChanged.connect(self._filtrar)
+        layout_lista.addWidget(self.busca)
+        self.label_sem_resultado = QLabel("Nenhum disparo encontrado.")
+        self.label_sem_resultado.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-style: italic;")
+        self.label_sem_resultado.hide()
+        layout_lista.addWidget(self.label_sem_resultado)
+        # Texto de cada disparo onde a busca procura (sem acentos nem maiúsculas)
+        self._textos_busca = [_sem_acento(" ".join(
+            [d["mensagem"]] + [x for g in d["grupos"] for x in (g["nome"], g["aluno"])]
+            + [os.path.basename(a) for a in d.get("anexos", [])])) for d in self.disparos]
         self.lista = QListWidget()
         for d in self.disparos:
             ok, total = historico.contar(d)
@@ -179,7 +210,9 @@ class HistoricoDialog(QDialog):
             trecho = trecho[:45] + "…" if len(trecho) > 45 else trecho
             self.lista.addItem(QListWidgetItem(f"{icone} {data}  •  {ok}/{total} grupo(s){aviso}\n{trecho}"))
         self.lista.currentRowChanged.connect(self._mostrar)
-        divisor.addWidget(self.lista)
+        layout_lista.addWidget(self.lista, 1)
+        self.busca.setEnabled(bool(self.disparos))
+        divisor.addWidget(coluna_lista)
 
         self.painel = QWidget()
         self.painel.setProperty("transparente", True)
@@ -224,6 +257,21 @@ class HistoricoDialog(QDialog):
                 botao.hide()
             self.tabela.hide()
 
+    def _filtrar(self, texto):
+        """Mostra só os disparos que têm todas as palavras buscadas"""
+        palavras = _sem_acento(texto).split()
+        visiveis = []
+        for i, alvo in enumerate(self._textos_busca):
+            mostra = all(p in alvo for p in palavras)
+            self.lista.setRowHidden(i, not mostra)
+            if mostra:
+                visiveis.append(i)
+        self.label_sem_resultado.setVisible(not visiveis)
+        self.painel.setVisible(bool(visiveis))
+        if visiveis and self.lista.currentRow() not in visiveis:
+            self.lista.setCurrentRow(visiveis[0])
+        self.botao_um.setEnabled(bool(visiveis))
+
     def _criar_acoes(self):
         """Botões que valem para o disparo selecionado na lista"""
         linha = QHBoxLayout()
@@ -235,10 +283,14 @@ class HistoricoDialog(QDialog):
         self.botao_viram.clicked.connect(self._ver_visualizacoes)
         self.botao_editar = QPushButton("✏️ Editar texto")
         self.botao_editar.clicked.connect(lambda: self._escolher("editar"))
+        self.botao_desafixar = QPushButton("📌 Desafixar")
+        self.botao_desafixar.setToolTip("Tira esta mensagem do topo dos grupos. Ela continua nos grupos.")
+        self.botao_desafixar.clicked.connect(lambda: self._escolher("desafixar"))
         self.botao_apagar = QPushButton("🗑 Apagar")
         self.botao_apagar.setProperty("tipo", "destrutivo")
         self.botao_apagar.clicked.connect(lambda: self._escolher("apagar"))
-        self.botoes_acao = (self.botao_reusar, self.botao_viram, self.botao_editar, self.botao_apagar)
+        self.botoes_acao = (self.botao_reusar, self.botao_viram, self.botao_editar, self.botao_desafixar,
+                            self.botao_apagar)
         for botao in self.botoes_acao:
             botao.setAutoDefault(False)
             botao.setStyleSheet("QPushButton { padding: 8px 10px; }")
@@ -259,6 +311,11 @@ class HistoricoDialog(QDialog):
             botao.setToolTip("Espere a operação em andamento terminar" if self.ocupado else
                              "" if envios else "Não há mensagens deste disparo no Telegram")
         self.botao_apagar.setText("🗑 Cancelar envios" if pendentes and not tem_enviada else "🗑 Apagar")
+        fixadas = any(e.get("fixada") for e in envios)
+        self.botao_desafixar.setVisible(fixadas)  # só aparece em disparos que fixaram a mensagem
+        self.botao_desafixar.setEnabled(not self.ocupado)
+        self.botao_desafixar.setToolTip("Espere a operação em andamento terminar" if self.ocupado else
+                                        "Tira esta mensagem do topo dos grupos. Ela continua nos grupos.")
 
     def _escolher(self, acao):
         self.acao = acao
@@ -288,6 +345,11 @@ class HistoricoDialog(QDialog):
             linhas.append(f"📎 {d['imagens']} anexo(s)" + (f": {nomes}" if nomes else ""))
         if d["cancelado"]:
             linhas.append("⏹ Interrompido antes do fim")
+        if d.get("fixar"):
+            fixados = sum(1 for g in d["grupos"] if any(e.get("fixada") for e in g["envios"]))
+            linhas.append(f"📌 Fixada em {fixados} grupo(s)")
+        if d.get("sem_previa"):
+            linhas.append("🔗 Sem prévia de links")
         linhas += [f"📝 {o}" for o in d["observacoes"]]
         self.label_detalhes.setText("\n".join(linhas))
         self.texto.setPlainText(d["mensagem"])
@@ -295,8 +357,9 @@ class HistoricoDialog(QDialog):
 
         # Quem não recebeu aparece primeiro
         grupos = sorted(d["grupos"], key=lambda g: g["enviados"] >= g["total"])
-        nova = _tabela(["Grupo", "Aluno", "Situação", "Motivo"],
-                       [[g["nome"], g["aluno"], historico.situacao(g, agendado), g["erro"]] for g in grupos])
+        nova = _tabela(["Grupo", "Aluno", "Situação", "Motivo / aviso"],
+                       [[g["nome"], g["aluno"], historico.situacao(g, agendado), g["erro"] or g.get("aviso", "")]
+                        for g in grupos])
         self.painel.layout().replaceWidget(self.tabela, nova)
         self.tabela.deleteLater()
         self.tabela = nova

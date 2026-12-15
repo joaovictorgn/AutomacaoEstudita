@@ -15,7 +15,7 @@ O instalador não tem assinatura digital, então o Windows pode mostrar "O Windo
 3. Na pasta do programa, execute `pip install -r requirements.txt`.
 4. Abra `AutomacaoEstudita.vbs`.
 
-Login, sessão, modelos (com uma cópia dos anexos) e histórico ficam em `%APPDATA%\AutomacaoEstudita`, fora da pasta do programa. Com o Python da Microsoft Store, o Windows desvia essa pasta para `%LOCALAPPDATA%\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\Roaming\AutomacaoEstudita`; na primeira abertura, o app instalado copia os dados de lá. Erros inesperados são gravados em `erros.log`, na mesma pasta.
+Login, sessão, modelos (com uma cópia dos anexos), histórico e as palavras acrescentadas ao corretor ficam em `%APPDATA%\AutomacaoEstudita`, fora da pasta do programa. Com o Python da Microsoft Store, o Windows desvia essa pasta para `%LOCALAPPDATA%\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\Roaming\AutomacaoEstudita`; na primeira abertura, o app instalado copia os dados de lá. Erros inesperados são gravados em `erros.log`, na mesma pasta.
 
 ## Publicar uma versão
 
@@ -28,4 +28,4 @@ git tag v3.4
 git push origin main v3.4
 ```
 
-O GitHub monta o instalador e o .zip e publica a versão. Para montar o instalador no seu computador, veja `instalador/montar.py`. Quem usa o app vê o aviso na próxima vez que abrir.
+O GitHub monta o instalador e o .zip e publica a versão. Para montar o instalador no seu computador, veja `instalador/montar.py`. Quem usa o app vê o aviso na próxima vez que abrir. A partir da 3.5, o app instalado se atualiza pelo botão "Atualizar agora": ele baixa o instalador, confere a soma SHA-256 informada pelo GitHub e instala em segundo plano.

@@ -350,6 +350,29 @@ QComboBox QAbstractItemView {
     selection-color: $AMARELO_FORTE;
 }
 
+QMenu {
+    background-color: $CARD;
+    color: $TEXTO;
+    border: 1px solid $BORDA;
+    border-radius: 8px;
+    padding: 4px;
+}
+
+QMenu::item {
+    padding: 6px 16px;
+    border-radius: 6px;
+}
+
+QMenu::item:selected {
+    background-color: $AMARELO_SUAVE;
+    color: $AMARELO_FORTE;
+}
+
+QPushButton::menu-indicator {
+    image: none;
+    width: 0px;
+}
+
 QCalendarWidget QWidget {
     background-color: $CARD;
     color: $TEXTO;

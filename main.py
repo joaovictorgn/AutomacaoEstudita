@@ -4,6 +4,7 @@ Ponto de entrada da aplicação
 import sys
 import os
 import ctypes
+import threading
 
 
 def avisar_e_sair(texto):
@@ -42,10 +43,22 @@ def fix_taskbar_icon():
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ID_APP)
 
 def avisar_instalador():
-    """O instalador procura este nome (AppMutex, em instalador/instalador.iss) para pedir que o app
+    """O instalador procura este nome ([Code] de instalador/instalador.iss) para pedir que o app
     seja fechado antes de atualizar ou remover. O Windows o libera quando o app fecha."""
     if sys.platform == 'win32':
         return ctypes.windll.kernel32.CreateMutexW(None, False, "AutomacaoEstudita.Aberto")
+
+
+def traduzir_qt(app):
+    """Textos do próprio Qt em português: botões Sim/Não, menu do botão direito (Copiar, Colar...)"""
+    from PyQt6.QtCore import QLibraryInfo, QTranslator
+    tradutor = QTranslator(app)
+    pasta = QLibraryInfo.path(QLibraryInfo.LibraryPath.TranslationsPath)
+    if tradutor.load("qtbase_pt_BR", pasta):
+        app.installTranslator(tradutor)
+        return True
+    print("⚠️ Tradução do Qt não encontrada; alguns botões aparecerão em inglês")
+    return False
 
 
 def testar():
@@ -61,6 +74,12 @@ def testar():
                               "ui/icons/logo_app.ico") if QPixmap(a).isNull()]
     if not carregar_fontes():
         problemas.append("fontes")
+    if not traduzir_qt(app):
+        problemas.append("tradução do Qt")
+    from utils.ortografia import corretor
+    corretor._carregar()
+    if not corretor.pronto or corretor.erros("redação") or not corretor.erros("concerteza"):
+        problemas.append("dicionário do corretor ortográfico")
     del app
     if problemas:
         print("Falta:", ", ".join(problemas))
@@ -121,8 +140,11 @@ def main():
         testar()
     if INSTALADO:
         avisar_instalador()
+        from utils import atualizacao
+        threading.Thread(target=atualizacao.limpar_downloads, daemon=True).start()  # instaladores já usados
     fix_taskbar_icon()
     app = QApplication(sys.argv)
+    traduzir_qt(app)
     carregar_fontes()
     app.setStyleSheet(STYLE_MAIN)
     app.setWindowIcon(icone_app())

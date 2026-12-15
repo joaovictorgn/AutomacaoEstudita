@@ -44,6 +44,11 @@ def criar_dados_do_exe(versao):
     return arquivo
 
 
+def dicionario_portugues():
+    import spellchecker
+    return Path(spellchecker.__file__).parent / "resources" / "pt.json.gz"
+
+
 def montar_app(versao):
     MONTAGEM.mkdir(exist_ok=True)
     shutil.rmtree(SAIDA / NOME, ignore_errors=True)  # só o que este script cria; o resto de dist/ fica
@@ -52,6 +57,8 @@ def montar_app(versao):
                "--version-file", criar_dados_do_exe(versao),
                "--add-data", f"{RAIZ / 'ui/icons'}{os.pathsep}ui/icons",
                "--add-data", f"{RAIZ / 'fonts'}{os.pathsep}fonts",
+               # Só o dicionário de português do corretor (o pacote traz outros idiomas)
+               "--add-data", f"{dicionario_portugues()}{os.pathsep}spellchecker/resources",
                "--distpath", SAIDA, "--workpath", MONTAGEM, "--specpath", MONTAGEM]
     for pacote in DISPENSAVEIS:
         comando += ["--exclude-module", pacote]

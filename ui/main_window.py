@@ -7,7 +7,7 @@ import html
 import asyncio
 import random
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
                               QTextEdit, QLineEdit, QListWidget, QProgressBar,
@@ -15,19 +15,21 @@ from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLay
                               QListWidgetItem, QCheckBox, QGroupBox, QApplication,
                               QDateTimeEdit, QRadioButton, QButtonGroup, QSizePolicy,
                               QSpinBox, QDateEdit, QInputDialog,
-                              QScrollArea, QFrame, QTabBar, QDialog)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QDate, QSize, QUrl
+                              QScrollArea, QFrame, QTabBar, QDialog, QMenu, QProgressDialog)
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QDate, QTime, QSize, QUrl
 from PyQt6.QtGui import (QDesktopServices, QFont, QImageReader, QPixmap, QTextCursor, QShortcut,
                          QKeySequence)
 
 from config import (INSTALADO, WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTERVALO_MAX, INTERVALO_MEDIO,
-                    VERSAO)
+                    VERSAO, HORARIO_INICIO, HORARIO_FIM)
 from controllers.message_controller import MessageController
 from telegram import conexao, mensagens
+from ui import corretor as corretor_ui
 from ui.tarefas import PorGrupoThread, TarefaThread
 from utils.group_manager import GroupManager
 from utils.icone import identificar_janela
-from utils import atualizacao, erros, historico, preferencias
+from utils import atualizacao, backup, erros, historico, preferencias
+from utils import telefone as fone
 from utils.erros import registrar as registrar_erro
 
 try:
@@ -43,12 +45,8 @@ def chave_ordenacao_texto(texto):
 
 
 def formatar_telefone(numero):
-    """"5511999999999" -> "+55 (11) 99999-9999". Números de outros países ficam só com o "+"."""
-    digitos = re.sub(r"\D", "", numero or "")
-    brasil = re.fullmatch(r"55(\d{2})(\d{4,5})(\d{4})", digitos)
-    if brasil:
-        return "+55 ({}) {}-{}".format(*brasil.groups())
-    return f"+{digitos}" if digitos else ""
+    """"5511999999999" -> "+55 (11) 99999-9999" """
+    return fone.formatar(numero)
 
 
 def telegram_para_html(texto):
@@ -201,17 +199,45 @@ class EnvioCancelado(Exception):
         self.talvez_entregue = talvez_entregue  # a internet caiu antes da confirmação
 
 
+class BaixarAtualizacaoThread(QThread):
+    """Baixa e confere o instalador da versão nova (ver utils/atualizacao.py)"""
+
+    progresso = pyqtSignal(int, int)   # bytes baixados, total
+    concluido = pyqtSignal(str, str)   # caminho do instalador, erro ("" = deu certo; "cancelado")
+
+    def __init__(self, instalador):
+        super().__init__()
+        self.instalador = instalador
+        self._cancelado = False
+
+    def cancelar(self):
+        self._cancelado = True
+
+    def run(self):
+        try:
+            caminho = atualizacao.baixar(self.instalador, self.progresso.emit, lambda: self._cancelado)
+            self.concluido.emit(caminho, "")
+        except atualizacao.AtualizacaoCancelada:
+            self.concluido.emit("", "cancelado")
+        except atualizacao.ArquivoDiferente as e:
+            self.concluido.emit("", str(e))
+        except Exception as e:
+            registrar_erro("Erro ao baixar a atualização", e)
+            self.concluido.emit("", "sem conexão com o GitHub" if isinstance(e, OSError) else str(e))
+
+
 class EnviarTesteThread(QThread):
     """Envia a mensagem para as "Mensagens Salvas" do próprio usuário (teste antes do disparo)"""
 
     concluido = pyqtSignal(bool, str)  # sucesso, erro
 
-    def __init__(self, telegram_client_manager, loop, mensagem, anexos):
+    def __init__(self, telegram_client_manager, loop, mensagem, anexos, previa=True):
         super().__init__()
         self.telegram_client_manager = telegram_client_manager
         self.loop = loop
         self.mensagem = mensagem
         self.anexos = anexos
+        self.previa = previa
 
     def run(self):
         try:
@@ -226,7 +252,8 @@ class EnviarTesteThread(QThread):
     async def _enviar(self):
         # 'me' = conversa do usuário consigo mesmo (Mensagens Salvas)
         for parte in mensagens.separar_partes(self.anexos) or [None]:
-            await mensagens.enviar_parte(self.telegram_client_manager.client, 'me', self.mensagem, parte)
+            await mensagens.enviar_parte(self.telegram_client_manager.client, 'me', self.mensagem, parte,
+                                         previa=self.previa)
 
 
 class DisparoGruposThread(QThread):
@@ -241,8 +268,13 @@ class DisparoGruposThread(QThread):
     MAX_ESPERAS = 3  # vezes que espera o Telegram numa mesma mensagem antes de desistir do grupo
 
     def __init__(self, telegram_client_manager, grupos_selecionados, mensagem_template,
-                 loop_compartilhado, schedule_dates=None, anexos=None, datas_por_grupo=None):
+                 loop_compartilhado, schedule_dates=None, anexos=None, datas_por_grupo=None,
+                 fixar=False, previa=True):
         super().__init__()
+        # Fixar a mensagem no topo de cada grupo (só no envio imediato: a agendada ainda não existe)
+        self.fixar = fixar and not schedule_dates
+        self.previa = previa  # False = sem o quadro de prévia embaixo dos links
+        self.nao_fixados = {}  # {grupo_id: motivo} onde a mensagem saiu, mas não pôde ser fixada
         self.telegram_client_manager = telegram_client_manager
         self.grupos = grupos_selecionados
         self.mensagem_template = mensagem_template
@@ -344,7 +376,8 @@ class DisparoGruposThread(QThread):
         try:
             return await conexao.acompanhar(
                 manager, mensagens.enviar_parte(client, entity, mensagem, self._partes[indice],
-                                                self._midias_prontas.get(indice), data_agendada),
+                                                self._midias_prontas.get(indice), data_agendada,
+                                                previa=self.previa),
                 limite=None, cancelado=lambda: self.cancelado)
         except conexao.SemConexao as e:
             if self.cancelado:
@@ -382,6 +415,18 @@ class DisparoGruposThread(QThread):
             if len(midias) == len(parte.arquivos) and all(midias):
                 self._midias_prontas[indice] = midias
         return criadas
+
+    async def _fixar(self, client, grupo, envio):
+        """Fixa a mensagem enviada. Se não der, ela continua enviada: só fica anotado o motivo."""
+        try:
+            await asyncio.sleep(0.5)
+            await conexao.acompanhar(self.telegram_client_manager,
+                                     mensagens.fixar(client, grupo['entity'], envio["edicao"]))
+            envio["fixada"] = True
+        except Exception as e:
+            motivo = mensagens.explicar_erro(e)
+            print(f"⚠️ Não foi possível fixar em {grupo['nome']}: {motivo}")
+            self.nao_fixados[grupo['id']] = motivo
 
     async def _esperar(self, segundos):
         """Espera que termina na hora se o disparo for cancelado"""
@@ -437,6 +482,8 @@ class DisparoGruposThread(QThread):
                     envio = await self._enviar_um(client, grupo['entity'], mensagem, data)
                     if envio["ids"]:
                         envios.append(envio)
+                        if self.fixar:
+                            await self._fixar(client, grupo, envio)
                 except EnvioCancelado as e:
                     if hasattr(e, "envio_incompleto"):
                         envios.append(e.envio_incompleto)
@@ -503,6 +550,8 @@ class DisparoGruposThread(QThread):
                 "erro": falta["erro"] if falta else "", "envios": list(self.registro.get(g["id"], [])),
                 "apagado": False,
             })
+            if g["id"] in self.nao_fixados:
+                grupos[-1]["aviso"] = f"não foi fixada: {self.nao_fixados[g['id']]}"
         return grupos
 
     def pausar(self):
@@ -543,6 +592,7 @@ class MainWindow(QWidget):
         self.thread_disparo = None
         self.thread_carregamento = None
         self.thread_teste = None
+        self.thread_atualizacao = None       # download da versão nova ("Atualizar agora")
         self.thread_historico = None         # edição ou exclusão de um disparo do histórico
         self.falhas_ultimo = []              # grupos que falharam no último disparo (para reenviar)
         self._params_ultimo_disparo = None   # mensagem/datas/anexos do último disparo
@@ -658,6 +708,9 @@ class MainWindow(QWidget):
         if reply == QMessageBox.StandardButton.Yes:
             print("Usuário confirmou saída")
             self.salvar_preferencias()  # garante que a seleção atual foi gravada
+            if self._em_andamento(self.thread_atualizacao):  # download pela metade: desiste dele
+                self.thread_atualizacao.cancelar()
+                self.thread_atualizacao.wait(3000)
             event.accept()
         else:
             print("Saída cancelada - janela deve permanecer aberta")
@@ -746,6 +799,14 @@ class MainWindow(QWidget):
         self.botao_agendamentos.setToolTip("Ver e cancelar mensagens agendadas no Telegram")
         self.botao_agendamentos.clicked.connect(self.abrir_agendamentos)
         layout.addWidget(self.botao_agendamentos)
+
+        self.botao_dados = QPushButton("💾 Dados ▾")
+        self.botao_dados.setToolTip("Levar os modelos e o histórico para outro computador")
+        menu_dados = QMenu(self.botao_dados)
+        menu_dados.addAction("Exportar dados...", self.exportar_dados)
+        menu_dados.addAction("Importar dados...", self.importar_dados)
+        self.botao_dados.setMenu(menu_dados)
+        layout.addWidget(self.botao_dados)
 
         self.label_conexao = QLabel()
         self.mostrar_estado_conexao(conexao.CONECTANDO)
@@ -862,21 +923,82 @@ class MainWindow(QWidget):
         caixa.setWindowTitle("Atualização disponível")
         caixa.setTextFormat(Qt.TextFormat.PlainText)
         caixa.setText(f"A versão {dados['versao']} está disponível. Você está usando a {VERSAO}.")
-        caixa.setInformativeText(
-            (f"Novidades:\n{novidades}\n\n" if novidades else "")
-            + "Como atualizar:\n"
-            + ("1. Baixe o instalador e feche o app.\n"
-               "2. Abra o arquivo baixado e siga as instruções.\n\n" if INSTALADO else
-               "1. Baixe o .zip e feche o app.\n"
-               "2. Descompacte e substitua os arquivos da pasta do programa.\n"
-               "3. Abra o app de novo.\n\n")
-            + "Seu login, seus modelos e o histórico continuam salvos."
-        )
-        botao_baixar = caixa.addButton("Baixar", QMessageBox.ButtonRole.AcceptRole)
+        automatica = INSTALADO and dados.get("instalador")
+        if automatica:
+            como = ("Clique em \"Atualizar agora\": o app baixa a versão nova, fecha, instala sozinho e "
+                    "abre de novo em cerca de 1 minuto.\n\n")
+        elif INSTALADO:
+            como = ("Como atualizar:\n1. Baixe o instalador e feche o app.\n"
+                    "2. Abra o arquivo baixado e siga as instruções.\n\n")
+        else:
+            como = ("Como atualizar:\n1. Baixe o .zip e feche o app.\n"
+                    "2. Descompacte e substitua os arquivos da pasta do programa.\n"
+                    "3. Abra o app de novo.\n\n")
+        caixa.setInformativeText((f"Novidades:\n{novidades}\n\n" if novidades else "") + como
+                                 + "Seu login, seus modelos e o histórico continuam salvos.")
+        botao_agora = caixa.addButton("Atualizar agora", QMessageBox.ButtonRole.AcceptRole) if automatica else None
+        botao_baixar = caixa.addButton("Baixar pelo navegador" if automatica else "Baixar",
+                                       QMessageBox.ButtonRole.ActionRole if automatica
+                                       else QMessageBox.ButtonRole.AcceptRole)
         caixa.addButton("Agora não", QMessageBox.ButtonRole.RejectRole)
+        if botao_agora:
+            caixa.setDefaultButton(botao_agora)
         caixa.exec()
-        if caixa.clickedButton() is botao_baixar:
+        if botao_agora and caixa.clickedButton() is botao_agora:
+            self.atualizar_agora()
+        elif caixa.clickedButton() is botao_baixar:
             QDesktopServices.openUrl(QUrl(dados["url"]))
+
+    def atualizar_agora(self):
+        """Baixa o instalador (com andamento), confere e, se tudo der certo, fecha o app para instalar"""
+        if self._em_andamento(self.thread_disparo, self.thread_historico) or getattr(self, "_ocupado", False):
+            QMessageBox.information(self, "Atualizar agora",
+                                    "Espere o envio ou a alteração em andamento terminar e tente de novo.")
+            return
+        dados = self._dados_atualizacao
+        andamento = QProgressDialog(f"Baixando a versão {dados['versao']}...", "Cancelar", 0, 100, self)
+        andamento.setWindowTitle("Atualizar agora")
+        andamento.setWindowModality(Qt.WindowModality.WindowModal)
+        andamento.setMinimumDuration(0)
+        andamento.setAutoClose(False)
+        andamento.setAutoReset(False)
+        andamento.setValue(0)
+        self.thread_atualizacao = BaixarAtualizacaoThread(dados["instalador"])
+        self.thread_atualizacao.progresso.connect(
+            lambda feito, total: (andamento.setValue(int(feito * 100 / total)),
+                                  andamento.setLabelText(f"Baixando a versão {dados['versao']}... "
+                                                         f"{feito / 1048576:.0f} de {total / 1048576:.0f} MB")))
+        andamento.canceled.connect(self.thread_atualizacao.cancelar)
+        self.thread_atualizacao.concluido.connect(lambda caminho, erro: self._ao_baixar_atualizacao(
+            andamento, dados, caminho, erro))
+        self.thread_atualizacao.start()
+
+    def _ao_baixar_atualizacao(self, andamento, dados, caminho, erro):
+        andamento.close()
+        if erro == "cancelado":
+            return
+        if erro:
+            resposta = QMessageBox.warning(
+                self, "Atualizar agora", f"Não foi possível baixar a atualização: {erro}.\n\n"
+                                         "Quer baixar pelo navegador?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.Yes)
+            if resposta == QMessageBox.StandardButton.Yes:
+                QDesktopServices.openUrl(QUrl(dados["url"]))
+            return
+        if self._em_andamento(self.thread_disparo, self.thread_historico):  # começou durante o download
+            QMessageBox.information(self, "Atualizar agora", "Um envio começou durante o download. "
+                                    "Clique em atualizar de novo quando ele terminar.")
+            return
+        try:
+            atualizacao.instalar(caminho)
+        except OSError as e:
+            registrar_erro("Não foi possível abrir o instalador", e)
+            QMessageBox.warning(self, "Atualizar agora", f"Não foi possível abrir o instalador:\n{e}")
+            return
+        self.adicionar_log(f"⬆ Instalando a versão {dados['versao']}; o app abre de novo sozinho")
+        self.salvar_preferencias()  # o rascunho e a seleção continuam na versão nova
+        self.fechar_sem_confirmar()
+        QApplication.quit()
 
     # =============================================================================
     # PREFERÊNCIA: LEMBRAR GRUPOS SELECIONADOS
@@ -1336,6 +1458,8 @@ class MainWindow(QWidget):
             "Exemplo:\n"
             "Olá {nome}! Lembrete importante sobre sua atividade..."
         )
+        # Palavras com erro ficam sublinhadas; sugestões no botão direito do mouse
+        corretor_ui.ativar(self.text_mensagem)
         # Cresce junto com o texto, sem barra de rolagem interna
         self.text_mensagem.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.text_mensagem.setMinimumHeight(self.ALTURA_MIN_MENSAGEM)
@@ -1541,6 +1665,23 @@ class MainWindow(QWidget):
         self.radio_agendado.toggled.connect(lambda _: self.atualizar_texto_iniciar())
 
         coluna_direita.addWidget(grupo_agendamento)
+
+        # Opções do envio
+        grupo_opcoes = QGroupBox("⚙️ Opções do envio")
+        layout_opcoes_envio = QVBoxLayout(grupo_opcoes)
+        self.check_fixar = QCheckBox("📌 Fixar a mensagem nos grupos")
+        self.check_fixar.setToolTip(
+            "Depois de enviar, fixa a mensagem no topo de cada grupo, sem notificar os participantes.\n"
+            "Sua conta precisa ter permissão para fixar mensagens no grupo (normalmente, ser administrador).")
+        self.check_sem_previa = QCheckBox("🔗 Sem prévia de links")
+        self.check_sem_previa.setToolTip(
+            "Os links da mensagem continuam funcionando, mas sem o quadro com imagem e título do site "
+            "que o Telegram coloca embaixo.\nNão muda nada em mensagens com anexo.")
+        layout_opcoes_envio.addWidget(self.check_fixar)
+        layout_opcoes_envio.addWidget(self.check_sem_previa)
+        coluna_direita.addWidget(grupo_opcoes)
+        # Mensagem agendada só existe no grupo na hora do envio: não dá para fixá-la antes
+        self.radio_agendado.toggled.connect(self._ajustar_opcao_fixar)
 
         # Botões de controle, um embaixo do outro
         self.botao_iniciar = QPushButton("▶ Enviar mensagem")
@@ -2434,6 +2575,9 @@ class MainWindow(QWidget):
             if resposta != QMessageBox.StandardButton.Yes:
                 return
 
+        if self.radio_imediato.isChecked() and not self._perguntar_horario():
+            return
+
         # Determinar se é agendado e montar as datas (uma por envio)
         schedule_dates = None
         datas_locais = []
@@ -2498,6 +2642,12 @@ class MainWindow(QWidget):
             )
         else:
             cabecalho = f"Deseja enviar mensagem para {len(selecionados)} grupo(s)?{info_anexos}\n"
+        fixar = self.check_fixar.isChecked() and not schedule_dates
+        sem_previa = self.check_sem_previa.isChecked()
+        opcoes = [t for t, ativo in (("📌 Fixar a mensagem nos grupos", fixar),
+                                     ("🔗 Sem prévia de links", sem_previa)) if ativo]
+        if opcoes:
+            cabecalho += "\n".join(opcoes) + "\n"
 
         texto_confirmacao = f"""{cabecalho}
 Mensagem:
@@ -2523,6 +2673,8 @@ Resumo:
             "mensagem": mensagem,
             "schedule_dates": schedule_dates,
             "anexos": list(self.anexos),
+            "fixar": fixar,
+            "previa": not sem_previa,
         }
         self._modo_reenvio = False
 
@@ -2533,7 +2685,9 @@ Resumo:
             mensagem,
             self.loop,
             schedule_dates=schedule_dates,
-            anexos=self.anexos
+            anexos=self.anexos,
+            fixar=fixar,
+            previa=not sem_previa
         )
         self._iniciar_thread_disparo()
 
@@ -2549,6 +2703,42 @@ Resumo:
         else:
             self.label_progresso.setText("Enviando mensagens...")
             self.adicionar_log(f"🚀 Disparo iniciado para {len(selecionados)} grupo(s)")
+
+    def _perguntar_horario(self, agora=None):
+        """Envio na hora fora do horário comercial: oferece agendar para o início do dia.
+        Retorna False se o usuário desistiu. Se ele escolher agendar, a tela passa para o agendamento."""
+        agora = agora or datetime.now()
+        if HORARIO_INICIO <= agora.hour < HORARIO_FIM:
+            return True
+        inicio = agora.replace(hour=HORARIO_INICIO, minute=0, second=0, microsecond=0)
+        if agora.hour >= HORARIO_FIM:
+            inicio += timedelta(days=1)
+        dia = "amanhã" if inicio.date() > agora.date() else "hoje"
+        agendar = f"Agendar para {dia} às {HORARIO_INICIO}h"
+        texto = (f"Agora são {agora:%H:%M}. Os alunos receberiam a mensagem fora do horário comercial.\n\n"
+                 f"Quer agendar para {dia} ({inicio:%d/%m}) às {HORARIO_INICIO}h?")
+        if self.check_fixar.isChecked():
+            texto += "\n\nObs.: mensagens agendadas não podem ser fixadas."
+        escolha = self._escolher(QMessageBox.Icon.Question, "Fora do horário", texto, [agendar, "Enviar agora"])
+        if escolha is None:
+            return False
+        if escolha == agendar:
+            self.radio_agendado.setChecked(True)
+            self.check_repetir.setChecked(False)
+            self.datetime_edit.setDateTime(QDateTime(QDate(inicio.year, inicio.month, inicio.day),
+                                                     QTime(inicio.hour, 0)))
+        return True
+
+    def _ajustar_opcao_fixar(self, agendado):
+        self.check_fixar.setEnabled(not agendado)
+        if agendado:
+            self.check_fixar.setChecked(False)
+            self.check_fixar.setToolTip("Só dá para fixar mensagens enviadas na hora: a agendada ainda não "
+                                        "existe no grupo.")
+        else:
+            self.check_fixar.setToolTip(
+                "Depois de enviar, fixa a mensagem no topo de cada grupo, sem notificar os participantes.\n"
+                "Sua conta precisa ter permissão para fixar mensagens no grupo (normalmente, ser administrador).")
 
     def _iniciar_thread_disparo(self):
         """Conecta os sinais de self.thread_disparo, inicia e ajusta os botões (disparo novo ou reenvio)"""
@@ -2620,7 +2810,9 @@ Resumo:
             self.loop,
             schedule_dates=params["schedule_dates"],
             anexos=params["anexos"],
-            datas_por_grupo={f["grupo"]["id"]: f["datas"] for f in falhas}
+            datas_por_grupo={f["grupo"]["id"]: f["datas"] for f in falhas},
+            fixar=params.get("fixar", False),
+            previa=params.get("previa", True)
         )
         self._iniciar_thread_disparo()
 
@@ -2746,7 +2938,8 @@ Resumo:
         self.botao_enviar_teste.setText("⏳ Enviando teste...")
 
         self.thread_teste = EnviarTesteThread(
-            self.telegram_client, self.loop, mensagem, list(self.anexos)
+            self.telegram_client, self.loop, mensagem, list(self.anexos),
+            previa=not self.check_sem_previa.isChecked()
         )
         self.thread_teste.concluido.connect(self.ao_concluir_teste)
         self.thread_teste.start()
@@ -2793,6 +2986,8 @@ Resumo:
         self.text_mensagem.setPlainText(disparo["mensagem"])
         self.ids_selecionados = pedidos & disponiveis
         self.radio_imediato.setChecked(True)
+        self.check_fixar.setChecked(disparo.get("fixar", False))
+        self.check_sem_previa.setChecked(disparo.get("sem_previa", False))
         self.atualizar_anexos()
         self.abas_grupos.setCurrentIndex(self.ABA_MARCADOS)  # para conferir quem foi marcado
         self.atualizar_lista_grupos()
@@ -2875,6 +3070,7 @@ Resumo:
 
         caixa = QTextEdit()
         caixa.setAcceptRichText(False)
+        corretor_ui.ativar(caixa)
         caixa.setPlainText(disparo["mensagem"])
         layout.addWidget(caixa, 1)
 
@@ -2923,7 +3119,8 @@ Resumo:
                     continue
                 await mensagens.editar_envio(
                     client, entity, envio, self._texto_enviado(disparo, grupo, envio),
-                    GroupManager.personalizar_mensagem_grupo(novo_texto, grupo["aluno"]))
+                    GroupManager.personalizar_mensagem_grupo(novo_texto, grupo["aluno"]),
+                    previa=not disparo.get("sem_previa", False))
                 editados.add(id(envio))
                 await asyncio.sleep(0.3)
 
@@ -2993,6 +3190,29 @@ Resumo:
         self._executar_no_historico(grupos, acao, (0.5, 0.5),
                                     "Cancelamento" if so_pendentes else "Exclusão", ao_concluir)
 
+    def desafixar_disparo(self, disparo):
+        """Tira do topo dos grupos as mensagens que este disparo fixou"""
+        grupos = [g for g in disparo["grupos"] if any(e.get("fixada") for e in g["envios"])]
+        if not grupos or not self._confirmar(
+                "Desafixar", f"Tirar esta mensagem do topo de {len(grupos)} grupo(s)?\n\n"
+                             "Ela continua nos grupos; só deixa de ficar fixada."):
+            return
+        desafixados = []
+
+        async def acao(client, entity, grupo):
+            for envio in grupo["envios"]:
+                if envio.get("fixada"):
+                    await mensagens.desafixar(client, entity, envio["edicao"])
+                    desafixados.append(envio)
+
+        def ao_concluir(feitos):
+            for envio in desafixados:
+                envio.pop("fixada", None)
+            if desafixados:
+                historico.atualizar_grupos(disparo["id"], grupos, f"desafixada em {len(feitos)} grupo(s)")
+
+        self._executar_no_historico(grupos, acao, (0.5, 0.5), "Desafixar", ao_concluir)
+
     # =============================================================================
     # HISTÓRICO E AGENDAMENTOS
     # =============================================================================
@@ -3006,7 +3226,7 @@ Resumo:
             self._id_historico = historico.registrar(
                 thread.mensagem_template, thread.anexos,
                 [d.astimezone().replace(tzinfo=None).isoformat() for d in thread.schedule_dates if d],
-                grupos, cancelado)
+                grupos, cancelado, fixar=thread.fixar, sem_previa=not thread.previa)
         except OSError as e:
             registrar_erro("Erro ao salvar histórico", e)
             QMessageBox.warning(self, "Histórico", f"Não foi possível gravar o disparo no histórico:\n{e}")
@@ -3015,7 +3235,8 @@ Resumo:
         from ui.dialogos import HistoricoDialog
         dialogo = HistoricoDialog(self, self.telegram_client, self.loop, self.entidades(), self._ocupado)
         dialogo.exec()
-        acoes = {"reusar": self.usar_de_novo, "editar": self.editar_disparo, "apagar": self.apagar_disparo}
+        acoes = {"reusar": self.usar_de_novo, "editar": self.editar_disparo, "apagar": self.apagar_disparo,
+                 "desafixar": self.desafixar_disparo}
         if dialogo.acao in acoes:
             acoes[dialogo.acao](dialogo.disparo)
 
@@ -3042,6 +3263,62 @@ Resumo:
             registrar_erro("Erro ao atualizar o histórico após cancelamento", e)
             QMessageBox.warning(self, "Histórico", "Os envios foram cancelados no Telegram, mas o histórico não "
                                                    f"pôde ser atualizado:\n{e}")
+
+    # =============================================================================
+    # DADOS (levar para outro computador)
+    # =============================================================================
+
+    def exportar_dados(self):
+        """Grava os modelos e o histórico num .zip"""
+        pasta = os.path.join(os.path.expanduser("~"), "Documents")
+        caminho, _ = QFileDialog.getSaveFileName(
+            self, "Exportar dados", os.path.join(pasta, backup.nome_sugerido()), "Arquivo zip (*.zip)")
+        if not caminho:
+            return
+        if not caminho.lower().endswith(".zip"):
+            caminho += ".zip"
+        try:
+            n_modelos, n_disparos = backup.exportar(caminho, self.modelos)
+        except OSError as e:
+            registrar_erro("Não foi possível exportar os dados", e)
+            QMessageBox.warning(self, "Exportar dados", f"Não foi possível gravar o arquivo:\n{e}")
+            return
+        self.adicionar_log(f"💾 Dados exportados para {caminho}")
+        QMessageBox.information(
+            self, "Exportar dados",
+            f"Arquivo salvo com {n_modelos} modelo(s) e {n_disparos} disparo(s) do histórico:\n{caminho}\n\n"
+            "No outro computador, use \"Dados\" > \"Importar dados\" e escolha este arquivo. "
+            "O login não vai junto: lá, entre com sua conta normalmente.")
+
+    def importar_dados(self):
+        """Soma ao app os modelos e o histórico de um .zip exportado"""
+        if getattr(self, "_ocupado", False) or self._em_andamento(self.thread_disparo, self.thread_historico):
+            QMessageBox.information(self, "Importar dados",
+                                    "Espere o envio ou a alteração em andamento terminar e tente de novo.")
+            return
+        caminho, _ = QFileDialog.getOpenFileName(
+            self, "Importar dados", os.path.join(os.path.expanduser("~"), "Documents"), "Arquivo zip (*.zip)")
+        if not caminho:
+            return
+        if not self._confirmar(
+                "Importar dados",
+                "Os modelos e o histórico do arquivo serão somados aos deste computador. "
+                "Nada do que já existe aqui será apagado ou substituído.\n\nContinuar?"):
+            return
+        try:
+            modelos, resumo = backup.importar(caminho, self.modelos)
+        except backup.ArquivoInvalido as e:
+            QMessageBox.warning(self, "Importar dados", str(e))
+            return
+        except OSError as e:
+            registrar_erro("Não foi possível importar os dados", e)
+            QMessageBox.warning(self, "Importar dados", f"Não foi possível importar os dados:\n{e}")
+            return
+        modelos.sort(key=lambda m: chave_ordenacao_texto(m["nome"]))
+        self.modelos = modelos
+        self.recarregar_combo_modelos(selecionar=self.combo_modelos.currentData())
+        self.adicionar_log(f"💾 Dados importados de {caminho}")
+        QMessageBox.information(self, "Importar dados", resumo)
 
     def adicionar_log(self, mensagem):
         """Adiciona mensagem ao log"""

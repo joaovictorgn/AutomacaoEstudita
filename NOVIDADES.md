@@ -1,4 +1,8 @@
-- Agora o app tem um instalador, e não é mais preciso ter o Python.
-- Para passar a usá-lo, baixe o arquivo Instalar_Automacao_Estudita em github.com/joaovictorgn/AutomacaoEstudita/releases/latest, feche o app e abra o arquivo.
-- Seu login, seus modelos e o histórico são trazidos na primeira abertura.
-- Depois de instalar, abra o app pelo atalho novo e apague o antigo.
+- Corretor ortográfico: palavras com erro ficam sublinhadas em vermelho; clique com o botão direito para ver sugestões ou adicionar a palavra ao dicionário.
+- Opções do envio: "Fixar a mensagem nos grupos" e "Sem prévia de links". No Histórico, o botão "Desafixar" tira a mensagem do topo dos grupos.
+- Busca no Histórico por texto, aluno ou grupo.
+- Envio na hora entre 22h e 7h pergunta se você prefere agendar para as 7h.
+- Botão "Dados" para exportar e importar modelos, histórico e palavras do corretor (para levar a outro computador).
+- Tela de login: escolha do país, telefone formatado ao digitar e botão para pegar o API ID e o API Hash.
+- Botões e menus do sistema em português (Sim/Não, Copiar, Colar).
+- Daqui em diante, o botão "Atualizar agora" baixa e instala as novas versões sozinho.

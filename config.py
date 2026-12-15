@@ -8,7 +8,7 @@ import shutil
 import sys
 
 # Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.4 = tag v3.4)
-VERSAO = "3.4"
+VERSAO = "3.5"
 REPOSITORIO = "joaovictorgn/AutomacaoEstudita"  # onde o app procura atualizações
 
 # True no app instalado (AutomacaoEstudita.exe); False quando roda pelo Python
@@ -150,4 +150,8 @@ FONT_SIZE_TITLE = 30
 INTERVALO_MIN = 1.5
 INTERVALO_MAX = 3.5
 INTERVALO_MEDIO = (INTERVALO_MIN + INTERVALO_MAX) / 2  # usado no tempo estimado
+
+# Envio na hora fora deste horário pergunta se não é melhor agendar para o início dele
+HORARIO_INICIO = 7   # 7h
+HORARIO_FIM = 22     # 22h
 

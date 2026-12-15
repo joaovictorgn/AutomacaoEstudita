@@ -88,14 +88,15 @@ def problema_nos_anexos(anexos):
     return None
 
 
-async def enviar_parte(client, entity, texto, parte=None, midias=None, data=None):
+async def enviar_parte(client, entity, texto, parte=None, midias=None, data=None, previa=True):
     """
     Envia (ou agenda) o texto sozinho (parte=None) ou uma parte dos anexos.
     "midias" são os mesmos arquivos já guardados no Telegram, para não subir tudo de novo.
+    previa=False: sem o quadro com imagem e título que o Telegram põe embaixo de um link.
     Retorna a lista de mensagens criadas.
     """
     if parte is None:
-        resultado = await client.send_message(entity, texto, schedule=data)
+        resultado = await client.send_message(entity, texto, schedule=data, link_preview=previa)
     else:
         arquivos = midias or parte.arquivos
         legenda = texto if parte.legenda_em is not None else None
@@ -228,9 +229,10 @@ async def apagar_envio(client, entity, envio, texto):
     await _com_espera(lambda: client.delete_messages(entity, envio["ids"], revoke=True))
 
 
-async def editar_envio(client, entity, envio, texto, novo_texto):
-    """Troca o texto (ou a legenda). "texto" é o atual, usado para achar a mensagem."""
-    extras = {}
+async def editar_envio(client, entity, envio, texto, novo_texto, previa=True):
+    """Troca o texto (ou a legenda). "texto" é o atual, usado para achar a mensagem.
+    previa=False mantém a mensagem sem a prévia de links (o Telegram a poria de volta)."""
+    extras = {"link_preview": previa}
     if esta_pendente(envio):
         # Mensagem agendada só é editada informando a data em que está agendada
         res = await _com_espera(lambda: client(
@@ -245,6 +247,16 @@ async def editar_envio(client, entity, envio, texto, novo_texto):
         await _com_espera(lambda: client.edit_message(entity, envio["edicao"], novo_texto, **extras))
     except errors.MessageNotModifiedError:
         pass  # já está com esse texto
+
+
+async def fixar(client, entity, id_mensagem):
+    """Fixa a mensagem no topo do grupo, sem notificar os participantes"""
+    await _com_espera(lambda: client.pin_message(entity, id_mensagem, notify=False))
+
+
+async def desafixar(client, entity, id_mensagem):
+    """Tira a mensagem do topo do grupo (ela continua no grupo)"""
+    await _com_espera(lambda: client.unpin_message(entity, id_mensagem, notify=False))
 
 
 def _nome_pessoa(pessoa):

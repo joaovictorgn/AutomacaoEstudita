@@ -20,9 +20,9 @@ MinVersion=10.0.17763
 DefaultDirName={localappdata}\Programs\AutomacaoEstudita
 DisableDirPage=yes
 DisableProgramGroupPage=yes
-; Nome criado pelo app enquanto está aberto (main.py): o instalador pede para fechá-lo, em vez de
-; encerrá-lo no meio de um disparo
-AppMutex=AutomacaoEstudita.Aberto
+; O app aberto cria o nome AutomacaoEstudita.Aberto (main.py). Em vez de AppMutex, o [Code] confere
+; esse nome: assim a atualização automática (/ATUALIZAR=1) pode esperar o app terminar de fechar.
+; Nunca encerra o app à força, no meio de um disparo
 CloseApplications=no
 WizardStyle=modern
 SetupIconFile=..\ui\icons\logo_app.ico
@@ -52,8 +52,51 @@ Name: "{autodesktop}\{#Nome}"; Filename: "{app}\{#Programa}"; AppUserModelID: "e
 
 [Run]
 Filename: "{app}\{#Programa}"; Description: "{cm:LaunchProgram,{#Nome}}"; Flags: nowait postinstall skipifsilent
+; Atualização pelo botão "Atualizar agora": abre o app de novo, já na versão nova
+Filename: "{app}\{#Programa}"; Flags: nowait; Check: Atualizando
 
 [Code]
+const
+  NomeAberto = 'AutomacaoEstudita.Aberto';
+
+function Atualizando(): Boolean;
+begin
+  Result := ExpandConstant('{param:ATUALIZAR|0}') = '1';
+end;
+
+{ Enquanto o app estiver aberto, pede para fechá-lo. False = o usuário desistiu. }
+function AppFechado(): Boolean;
+begin
+  Result := True;
+  while CheckForMutexes(NomeAberto) do
+    if SuppressibleMsgBox('O {#Nome} está aberto. Feche o app e clique em Repetir.',
+        mbError, MB_RETRYCANCEL, IDCANCEL) = IDCANCEL then
+    begin
+      Result := False;
+      Exit;
+    end;
+end;
+
+function InitializeSetup(): Boolean;
+var
+  Espera: Integer;
+begin
+  { Na atualização automática, o app acabou de pedir para fechar: espera até 1 minuto }
+  if Atualizando() then
+    for Espera := 1 to 120 do
+    begin
+      if not CheckForMutexes(NomeAberto) then
+        Break;
+      Sleep(500);
+    end;
+  Result := AppFechado();
+end;
+
+function InitializeUninstall(): Boolean;
+begin
+  Result := AppFechado();
+end;
+
 procedure CurUninstallStepChanged(Etapa: TUninstallStep);
 var
   Pasta: String;
