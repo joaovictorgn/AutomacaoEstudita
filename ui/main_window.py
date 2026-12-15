@@ -16,7 +16,7 @@ from PyQt6.QtWidgets import (QBoxLayout, QSystemTrayIcon, QWidget, QPushButton, 
                               QListWidgetItem, QCheckBox, QGroupBox, QApplication,
                               QDateTimeEdit, QRadioButton, QButtonGroup, QSizePolicy,
                               QSpinBox, QDateEdit, QInputDialog,
-                              QScrollArea, QFrame, QTabBar, QDialog, QProgressDialog)
+                              QScrollArea, QFrame, QMenu, QTabBar, QDialog, QProgressDialog)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QDate, QTime, QSize, QUrl
 from PyQt6.QtGui import (QColor, QPainter, QPainterPath, QDesktopServices, QFont, QImageReader, QPixmap, QTextCursor, QShortcut,
                          QKeySequence)
@@ -31,7 +31,7 @@ from ui.textos import QLabel, QMessageBox
 from ui.tarefas import PorGrupoThread, TarefaThread
 from utils.group_manager import GroupManager
 from utils.icone import icone_app, identificar_janela
-from utils import atualizacao, backup, erros, historico, preferencias
+from utils import atualizacao, backup, equipe, erros, historico, preferencias
 from utils import telefone as fone
 from utils.erros import registrar as registrar_erro
 from utils.ortografia import corretor
@@ -648,6 +648,7 @@ class MainWindow(QWidget):
 
         # Preferências salvas (preferencias.json, em %APPDATA%)
         self.prefs = preferencias.carregar()
+        self.equipe = equipe.carregar()  # quem trabalha na escola, com a tag e o @ de cada um
         self.modelos = preferencias.carregar_modelos()  # modelos de mensagem (modelos.json, em %APPDATA%)
         try:
             historico.importar_ultimo_disparo()
@@ -788,7 +789,7 @@ class MainWindow(QWidget):
         self.barra = barra = BarraNavegacao(self, self._avatar, **self.prefs["barra"])
         # Os botões continuam acessíveis pela janela, que é quem sabe o que cada um faz
         for nome in ("label_foto", "label_usuario", "check_manter_grupos", "botao_atualizacao", "botao_historico",
-                     "botao_agendamentos", "botao_dados", "label_conexao", "botao_logout"):
+                     "botao_agendamentos", "botao_respostas", "botao_equipe", "botao_dados", "label_conexao", "botao_logout"):
             setattr(self, nome, getattr(barra, nome))
 
         self._foto_usuario.connect(barra.mostrar_foto)
@@ -798,6 +799,8 @@ class MainWindow(QWidget):
         self.botao_atualizacao.clicked.connect(self.mostrar_atualizacao)
         self.botao_historico.clicked.connect(self.abrir_historico)
         self.botao_agendamentos.clicked.connect(self.abrir_agendamentos)
+        self.botao_respostas.clicked.connect(self.abrir_respostas)
+        self.botao_equipe.clicked.connect(self.abrir_equipe)
         self.botao_logout.clicked.connect(self.confirmar_logout)
         barra.acao_dados("Exportar dados...", "exportar", self.exportar_dados)
         barra.acao_dados("Importar dados...", "importar", self.importar_dados)
@@ -1088,14 +1091,14 @@ class MainWindow(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
         caixa.setTextFormat(Qt.TextFormat.PlainText)
         caixa.setDefaultButton(QMessageBox.StandardButton.No)
-        apagar = QCheckBox("Apagar também os modelos, o histórico e o rascunho deste computador")
+        apagar = QCheckBox("Apagar também os modelos, o histórico, a equipe e o rascunho deste computador")
         apagar.setToolTip("Marque se outra pessoa vai usar este computador. Não dá para desfazer.\n"
                           "As mensagens continuam no Telegram, e as cópias automáticas já feitas continuam na pasta.")
         caixa.setCheckBox(apagar)
         sair = caixa.exec() == QMessageBox.StandardButton.Yes
         if sair and apagar.isChecked() and not self._confirmar(
-                "Apagar os dados", "Os modelos (com os anexos), o histórico de disparos, o rascunho, as preferências e "
-                "as palavras do corretor serão apagados deste computador. Não dá para desfazer.\n\n"
+                "Apagar os dados", "Os modelos (com os anexos), o histórico de disparos, o rascunho, a equipe, as "
+                "preferências e as palavras do corretor serão apagados deste computador. Não dá para desfazer.\n\n"
                 "Se quiser guardar uma cópia, escolha Não e use \"Dados\" > \"Exportar dados\" antes.\n\n"
                 "Apagar e sair?"):
             return False, False
@@ -1432,6 +1435,22 @@ class MainWindow(QWidget):
         caixa.setTextCursor(cursor)
         caixa.setFocus()
 
+    def mostrar_menu_equipe(self):
+        """Lista da equipe: escolher uma pessoa põe a tag dela na mensagem"""
+        menu = QMenu(self)
+        for p in self.equipe:
+            menu.addAction(f"{{{p['tag']}}}   @{p['usuario']}",
+                           lambda tag=p["tag"]: self._inserir_tag(tag))
+        if self.equipe:
+            menu.addSeparator()
+        menu.addAction("Gerenciar a equipe...", self.abrir_equipe)
+        menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        menu.popup(self.botao_marcar.mapToGlobal(self.botao_marcar.rect().bottomLeft()))
+
+    def _inserir_tag(self, tag):
+        self.text_mensagem.textCursor().insertText(f"{{{tag}}}")
+        self.text_mensagem.setFocus()
+
     def criar_coluna_mensagem(self):
         """Cria coluna com mensagem e controles"""
         layout = QVBoxLayout()
@@ -1475,6 +1494,16 @@ class MainWindow(QWidget):
             )
             botao.clicked.connect(lambda _, m=marcador: self.aplicar_formatacao(m))
             layout_formatacao.addWidget(botao)
+
+        self.botao_marcar = QPushButton("@")
+        self.botao_marcar.setToolTip("Marcar alguém da equipe da escola")
+        self.botao_marcar.setFixedSize(34, 34)
+        self.botao_marcar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.botao_marcar.setStyleSheet(
+            "QPushButton { padding: 0px; font-size: 15px; font-weight: bold; "
+            "min-width: 34px; max-width: 34px; min-height: 34px; max-height: 34px; }")
+        self.botao_marcar.clicked.connect(self.mostrar_menu_equipe)
+        layout_formatacao.addWidget(self.botao_marcar)
         layout_titulo.addLayout(layout_formatacao)
         layout_titulo.setAlignment(layout_formatacao, Qt.AlignmentFlag.AlignVCenter)
 
@@ -1927,6 +1956,10 @@ class MainWindow(QWidget):
     LIMITE_TEXTO = 4096
     LIMITE_LEGENDA = 1024
 
+    def texto_com_equipe(self):
+        """O texto da caixa com as tags da equipe já trocadas pelos @ (o {nome} continua)"""
+        return equipe.trocar_tags(self.text_mensagem.toPlainText().strip(), self.equipe)
+
     def contar_caracteres(self):
         """
         Tamanho da mensagem como o Telegram conta: sem os marcadores de formatação e com o
@@ -1939,7 +1972,7 @@ class MainWindow(QWidget):
 
         nomes = [g.get('nome_aluno', '') for g in self.obter_grupos_selecionados()]
         texto = GroupManager.personalizar_mensagem_grupo(
-            self.text_mensagem.toPlainText().strip(), max(nomes, key=len, default="Nome"))
+            self.texto_com_equipe(), max(nomes, key=len, default="Nome"))
         texto, _ = markdown.parse(texto)
         # O Telegram conta em unidades UTF-16 (a maioria dos emojis vale 2)
         return (len(texto.encode("utf-16-le")) // 2,
@@ -2377,7 +2410,7 @@ class MainWindow(QWidget):
 
     def atualizar_preview(self):
         """Mostra a mensagem como ela chega no primeiro grupo selecionado"""
-        template = self.text_mensagem.toPlainText().strip()
+        template = self.texto_com_equipe()
         selecionados = self.obter_grupos_selecionados()
 
         if selecionados:
@@ -2616,7 +2649,8 @@ class MainWindow(QWidget):
         if self._avisar_sem_conexao():
             return
 
-        mensagem = self.text_mensagem.toPlainText().strip()
+        # Daqui em diante (envio, reenvio e histórico), o texto já leva os @ da equipe
+        mensagem = self.texto_com_equipe()
         if not mensagem and not self.anexos:
             QMessageBox.warning(self, "Atenção", "Digite uma mensagem ou anexe pelo menos um arquivo")
             return
@@ -2722,6 +2756,10 @@ class MainWindow(QWidget):
                            else f"em {len(sem_permissao)} grupo(s)")
                 cabecalho += (f"⚠️ Sua conta não tem permissão para fixar {quantos}. A mensagem será "
                               f"enviada, mas não fixada:\n{nomes}\n")
+        desconhecidas = equipe.tags_desconhecidas(mensagem)
+        if desconhecidas:
+            cabecalho += (f"⚠️ {', '.join(desconhecidas[:6])} não corresponde a ninguém da equipe e vai aparecer "
+                          "assim mesmo na mensagem.\n")
         suspeitas = self._palavras_suspeitas(mensagem)
         if suspeitas:
             lista = ", ".join(suspeitas[:8]) + (f" e mais {len(suspeitas) - 8}" if len(suspeitas) > 8 else "")
@@ -3027,7 +3065,7 @@ Resumo:
 
     def enviar_teste(self):
         """Envia a mensagem para as Mensagens Salvas do usuário, personalizada como no 1º grupo selecionado"""
-        mensagem_template = self.text_mensagem.toPlainText().strip()
+        mensagem_template = self.texto_com_equipe()
         if not mensagem_template and not self.anexos:
             QMessageBox.warning(self, "Atenção", "Digite uma mensagem ou anexe um arquivo para testar")
             return
@@ -3121,16 +3159,20 @@ Resumo:
     TEXTOS_LEMBRETE = {
         "viram": "{nome}, passando para lembrar da mensagem acima 👆",
         "responderam": "{nome}, conseguiu ver a mensagem acima? 👆",
+        "resposta": "",  # do painel "Esperando resposta": o texto é de quem responde
     }
 
     def preparar_lembrete(self, ids_grupos, modo):
         """Marca só os grupos escolhidos em "Quem visualizou"/"Quem respondeu" e deixa um texto de
-        lembrete na caixa, para o usuário conferir e enviar como de costume"""
+        lembrete na caixa, para o usuário conferir e enviar como de costume. No modo "resposta" (painel
+        "Esperando resposta"), a caixa fica vazia."""
+        titulo = "Responder" if modo == "resposta" else "Lembrete"
         if not self.todos_grupos:
-            QMessageBox.information(self, "Lembrete", "Espere a lista de grupos carregar e tente de novo.")
+            QMessageBox.information(self, titulo, "Espere a lista de grupos carregar e tente de novo.")
             return
         if (self.text_mensagem.toPlainText().strip() or self.anexos or self.ids_selecionados) and not self._confirmar(
-                "Lembrete", "Substituir a mensagem, os anexos e os grupos marcados agora pelo lembrete?"):
+                titulo, "Substituir a mensagem, os anexos e os grupos marcados agora "
+                + ("pelo grupo que vai receber a resposta?" if modo == "resposta" else "pelo lembrete?")):
             return
         disponiveis = {g['id'] for g in self.todos_grupos}
         pedidos = set(ids_grupos)
@@ -3147,12 +3189,14 @@ Resumo:
         self.agendar_salvar_preferencias()
         self.text_mensagem.setFocus()
         self.text_mensagem.moveCursor(QTextCursor.MoveOperation.End)
-        texto = (f"🔔 Lembrete pronto para {len(self.ids_selecionados)} grupo(s). "
+        texto = ("💬 Grupo marcado. Escreva a resposta e envie."
+                 if modo == "resposta" else
+                 f"🔔 Lembrete pronto para {len(self.ids_selecionados)} grupo(s). "
                  "Confira o texto e os grupos e envie quando quiser.")
         self.label_progresso.setText(texto)
         self.adicionar_log(texto)
         if pedidos - disponiveis:
-            QMessageBox.warning(self, "Lembrete", f"{len(pedidos - disponiveis)} grupo(s) não estão mais na "
+            QMessageBox.warning(self, titulo, f"{len(pedidos - disponiveis)} grupo(s) não estão mais na "
                                 "sua lista e ficaram de fora.")
 
     def _executar_no_historico(self, grupos, acao, intervalo, rotulo, ao_concluir):
@@ -3216,7 +3260,7 @@ Resumo:
             f"{len(grupos)} grupo(s), {len(envios)} envio(s)"
             + (f", sendo {len(pendentes)} ainda agendado(s)" if pendentes else "") + ".\n"
             f"O novo texto substitui {'o texto que acompanha os anexos' if com_anexos else 'o atual'}. "
-            "{nome} continua valendo, e a formatação (**negrito**, __itálico__) também."
+            "{nome} e as tags da equipe continuam valendo, e a formatação (**negrito**, __itálico__) também."
         )
         aviso.setWordWrap(True)
         layout.addWidget(aviso)
@@ -3252,7 +3296,7 @@ Resumo:
         if dialogo.exec() != QDialog.DialogCode.Accepted:
             return
 
-        novo_texto = caixa.toPlainText().strip()
+        novo_texto = equipe.trocar_tags(caixa.toPlainText().strip(), self.equipe)
         if not novo_texto and not com_anexos:
             QMessageBox.warning(self, "Atenção", "A mensagem não pode ficar vazia.")
             return
@@ -3394,6 +3438,38 @@ Resumo:
         if dialogo.acao in acoes:
             acoes[dialogo.acao](dialogo.disparo)
 
+    def abrir_respostas(self):
+        """Grupos em que a família escreveu e ninguém da escola respondeu"""
+        from ui.dialogos import RespostasDialog
+        if not self.todos_grupos:
+            QMessageBox.information(self, "Esperando resposta",
+                                    "Espere a lista de grupos carregar e tente de novo.")
+            return
+        if self._avisar_sem_conexao():
+            return
+        dialogo = RespostasDialog(self, self.telegram_client, self.loop, self.todos_grupos, self.equipe,
+                                  self.prefs["respostas_dispensadas"])
+        dialogo.dispensadas_mudaram.connect(self.salvar_preferencias)
+        dialogo.exec()
+        if dialogo.grupos_resposta:
+            self.preparar_lembrete(dialogo.grupos_resposta, "resposta")
+
+    def abrir_equipe(self):
+        """Quem trabalha na escola: as tags que marcam cada pessoa na mensagem"""
+        from ui.dialogos import EquipeDialog
+        dialogo = EquipeDialog(self, self.equipe)
+        if dialogo.exec() != QDialog.DialogCode.Accepted or dialogo.pessoas == self.equipe:
+            return
+        try:
+            equipe.salvar(dialogo.pessoas)
+        except OSError as e:
+            registrar_erro("Não foi possível salvar a equipe", e)
+            QMessageBox.warning(self, "Equipe da escola", f"Não foi possível salvar a lista:\n{e}")
+            return
+        self.equipe = dialogo.pessoas
+        self.atualizar_contador()  # e o preview
+        self.adicionar_log(f"👥 Equipe da escola atualizada: {len(self.equipe)} pessoa(s)")
+
     def abrir_agendamentos(self):
         from ui.dialogos import AgendamentosDialog
         if not self.todos_grupos:
@@ -3456,7 +3532,7 @@ Resumo:
             return
         if not self._confirmar(
                 "Importar dados",
-                "Os modelos e o histórico do arquivo serão somados aos deste computador. "
+                "Os modelos, o histórico e a equipe do arquivo serão somados aos deste computador. "
                 "Nada do que já existe aqui será apagado ou substituído.\n\nContinuar?"):
             return
         try:
@@ -3470,6 +3546,8 @@ Resumo:
             return
         modelos.sort(key=lambda m: chave_ordenacao_texto(m["nome"]))
         self.modelos = modelos
+        self.equipe = equipe.carregar()
+        self.atualizar_contador()
         self.recarregar_combo_modelos(selecionar=self.combo_modelos.currentData())
         self.adicionar_log(f"💾 Dados importados de {caminho}")
         QMessageBox.information(self, "Importar dados", resumo)
@@ -3520,7 +3598,7 @@ Resumo:
         if not config["pasta"]:
             if not self._confirmar(
                     "Cópia automática",
-                    "Uma vez por semana, o app vai salvar uma cópia dos modelos, do histórico e das palavras do "
+                    "Uma vez por semana, o app vai salvar uma cópia dos modelos, do histórico, da equipe e das palavras do "
                     f"corretor numa pasta escolhida por você. Ficam guardadas as {backup.COPIAS_GUARDADAS} "
                     "cópias mais recentes.\n\nDe preferência, escolha uma pasta do Google Drive ou do OneDrive: "
                     "assim a cópia fica a salvo mesmo se o computador quebrar.\n\nEscolher a pasta agora?"):

@@ -1,8 +1,8 @@
 """
 Cópia dos dados do app num arquivo .zip, para levar a outro computador.
 
-Vão no arquivo: os modelos de mensagem (com os anexos), o histórico de disparos e as palavras
-acrescentadas ao corretor ortográfico.
+Vão no arquivo: os modelos de mensagem (com os anexos), o histórico de disparos, a equipe da escola e
+as palavras acrescentadas ao corretor ortográfico.
 Não vão: o login e a sessão do Telegram (no outro computador, entra-se de novo), as preferências
 (seleção de grupos, filtros e rascunho, que são deste computador) e o erros.log.
 
@@ -22,13 +22,14 @@ import zlib
 from datetime import datetime, timedelta
 
 from config import VERSAO
-from utils import historico, ortografia, preferencias
+from utils import equipe, historico, ortografia, preferencias
 
 IDENTIFICACAO = "automacao_estudita_dados.json"  # mostra que o .zip foi feito pelo app
 _MODELOS = "modelos.json"
 _HISTORICO = "historico.json"
 _ANEXOS = "anexos_modelos/"
 _DICIONARIO = "dicionario.txt"
+_EQUIPE = "equipe.json"
 
 
 # Limites da importação, bem acima do uso normal: um .zip pequeno pode conter dados que enchem o disco
@@ -111,6 +112,7 @@ def exportar(caminho, modelos):
                 registros.append({"nome": m["nome"], "texto": m["texto"], "anexos": anexos})
             z.writestr(_MODELOS, json.dumps(registros, ensure_ascii=False, indent=2))
             z.writestr(_HISTORICO, json.dumps(disparos, ensure_ascii=False, indent=2))
+            z.writestr(_EQUIPE, json.dumps(equipe.carregar(), ensure_ascii=False, indent=2))
             z.writestr(_DICIONARIO, "\n".join(sorted(set(ortografia._ler_pessoais()))))
         os.replace(temporario, caminho)
     except BaseException:
@@ -266,6 +268,7 @@ def _importar(caminho, modelos):
                                   "(botão \"Dados\" > \"Exportar dados\").")
         recebidos_modelos = _ler_do_zip(z, _MODELOS)
         recebidos_historico = _ler_do_zip(z, _HISTORICO)
+        recebidos_equipe = _ler_do_zip(z, _EQUIPE)  # não existe nas cópias feitas até a 3.9
         try:
             palavras = _ler_texto(z, _DICIONARIO).split()
         except KeyError:
@@ -284,18 +287,23 @@ def _importar(caminho, modelos):
             for pasta in set(pastas_novas):
                 shutil.rmtree(pasta, ignore_errors=True)
             raise
+    pessoas, n_pessoas = equipe.juntar(equipe.carregar(), recebidos_equipe)
+    if n_pessoas:
+        equipe.salvar(pessoas)
     conhecidas = set(ortografia._ler_pessoais())
     novas_palavras = sorted({p.casefold() for p in palavras if len(p) <= 60} - conhecidas)
     for palavra in novas_palavras:
         ortografia.corretor.adicionar(palavra)
 
     linhas = [f"Modelos adicionados: {n_modelos}", f"Disparos adicionados ao histórico: {n_disparos}"]
+    if n_pessoas:
+        linhas.append(f"Pessoas adicionadas à equipe da escola: {n_pessoas}")
     if novas_palavras:
         linhas.append(f"Palavras adicionadas ao corretor ortográfico: {len(novas_palavras)}")
     if faltando:
         linhas.append(f"{faltando} anexo(s) de modelos não estavam no arquivo e ficaram de fora.")
     if invalidos:
         linhas.append(f"{invalidos} disparo(s) do arquivo tinham dados inválidos e ficaram de fora.")
-    if not invalidos and not n_modelos and not n_disparos and not novas_palavras:
+    if not invalidos and not n_modelos and not n_disparos and not n_pessoas and not novas_palavras:
         linhas.append("Tudo o que havia no arquivo já estava neste computador.")
     return novos_modelos, "\n".join(linhas)

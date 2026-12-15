@@ -6,17 +6,18 @@ import asyncio
 from collections import defaultdict
 from datetime import datetime
 
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
-from PyQt6.QtWidgets import (QAbstractItemView, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
+from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
+from PyQt6.QtGui import QDesktopServices
+from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
                              QLineEdit, QListWidget, QListWidgetItem, QProgressBar,
                              QPushButton, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
                              QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
 from ui import styles as estilo
-from telegram import conexao, mensagens
-from ui.tarefas import PorGrupoThread
+from telegram import conexao, mensagens, respostas
+from ui.tarefas import PorGrupoThread, TarefaThread
 from ui.textos import QLabel, QMessageBox, dica
-from utils import historico
+from utils import equipe, historico
 from utils.erros import registrar as registrar_erro
 from utils.group_manager import GroupManager
 
@@ -342,7 +343,7 @@ class HistoricoDialog(QDialog):
             QMessageBox.warning(self, "Sem conexão", "Você está sem internet. Tente de novo quando ela voltar.")
             return
         consulta = VisualizacoesDialog(self, self.telegram_client, self.loop, self.entidades,
-                                       self.disparos[self.lista.currentRow()], modo)
+                                       self.disparos[self.lista.currentRow()], modo, equipe.carregar())
         if consulta.exec() == QDialog.DialogCode.Accepted and consulta.grupos_lembrete:
             self.grupos_lembrete = consulta.grupos_lembrete
             self.modo_lembrete = modo
@@ -413,10 +414,10 @@ class VisualizacoesDialog(QDialog):
 
     VIRAM, RESPONDERAM = "viram", "responderam"
 
-    def __init__(self, parent, telegram_client, loop, entidades, disparo, modo=VIRAM):
+    def __init__(self, parent, telegram_client, loop, entidades, disparo, modo=VIRAM, pessoas=()):
         super().__init__(parent)
         self.modo = modo
-        self.leituras = {}  # {grupo_id: (viram, nao_viram)} ou {grupo_id: [respostas]}
+        self.leituras = {}  # {grupo_id: (viram, nao_viram, equipe)} ou {grupo_id: (respostas, equipe)}
         self.grupos_lembrete = []  # ids escolhidos para o lembrete (ao fechar com o botão)
         nome = "Quem visualizou" if modo == self.VIRAM else "Quem respondeu"
         self.setWindowTitle(nome)
@@ -434,10 +435,10 @@ class VisualizacoesDialog(QDialog):
         self.barra = QProgressBar()
         self.barra.setTextVisible(False)
         layout.addWidget(self.barra)
-        nota = QLabel("Você não entra na conta. O Telegram só informa quem viu em grupos pequenos (até cerca "
+        nota = QLabel("Você e a equipe da escola não entram na conta. O Telegram só informa quem viu em grupos pequenos (até cerca "
                       "de 100 pessoas) e por cerca de 7 dias depois do envio." if modo == self.VIRAM else
                       "Conta quem escreveu qualquer coisa no grupo depois da mensagem (até 300 mensagens "
-                      "seguintes), sem contar você e os bots.")
+                      "seguintes), sem contar você, a equipe da escola e os bots.")
         nota.setWordWrap(True)
         nota.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
         layout.addWidget(nota)
@@ -467,7 +468,8 @@ class VisualizacoesDialog(QDialog):
             texto = GroupManager.personalizar_mensagem_grupo(
                 envio.get("texto", disparo["mensagem"]), grupo["aluno"])
             consulta = mensagens.quem_viu if modo == self.VIRAM else mensagens.quem_respondeu
-            self.leituras[grupo["grupo_id"]] = await consulta(client, entity, envio, texto)
+            self.leituras[grupo["grupo_id"]] = await consulta(
+                client, entity, envio, texto, lambda pessoa: equipe.eh_da_equipe(pessoa, pessoas))
 
         self.label_status.setText(f"⏳ Consultando {len(self.grupos)} grupo(s) no Telegram...")
         self.thread_consulta = PorGrupoThread(telegram_client, loop, self.grupos, entidades, acao, (0.3, 0.6))
@@ -483,7 +485,7 @@ class VisualizacoesDialog(QDialog):
         if self.modo == self.RESPONDERAM:
             self._mostrar_respostas(feitos, erros)
             return
-        vistos = {gid for gid, (viram, _) in self.leituras.items() if viram}
+        vistos = {gid for gid, (viram, _, _) in self.leituras.items() if viram}
         self._oferecer_lembrete([gid for gid in self.leituras if gid not in vistos], "em que ninguém viu")
         texto = f"👁 Vista por alguém em {len(vistos)} de {len(feitos)} grupo(s) consultado(s)."
         if erros:
@@ -496,11 +498,11 @@ class VisualizacoesDialog(QDialog):
                 motivo = self.thread_consulta.motivos.get(g["grupo_id"], "não consultado")
                 linhas.append([g["nome"], "—", f"⚠️ {motivo}"])
                 continue
-            viram, nao_viram = self.leituras[g["grupo_id"]]
+            viram, nao_viram, da_equipe = self.leituras[g["grupo_id"]]
             linhas.append([
                 g["nome"],
-                ", ".join(f"{nome} ({data.strftime('%d/%m %H:%M')})" if data else nome
-                          for nome, data in viram) or "Ninguém ainda",
+                (self._nomes(viram) or "Ninguém ainda")
+                + (f"\nEquipe da escola: {self._nomes(da_equipe)}" if da_equipe else ""),
                 "(lista de participantes indisponível)" if nao_viram is None else ", ".join(nao_viram) or "—",
             ])
         nova = _tabela(["Grupo", "Viram", "Ainda não viram"], linhas)
@@ -509,8 +511,12 @@ class VisualizacoesDialog(QDialog):
         self.tabela = _trocar(self.layout(), self.tabela, nova)
         nova.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)  # nomes em várias linhas
 
+    @staticmethod
+    def _nomes(leituras):
+        return ", ".join(f"{nome} ({data.strftime('%d/%m %H:%M')})" if data else nome for nome, data in leituras)
+
     def _mostrar_respostas(self, feitos, erros):
-        com_resposta = {gid for gid, respostas in self.leituras.items() if respostas}
+        com_resposta = {gid for gid, (respostas, _) in self.leituras.items() if respostas}
         self._oferecer_lembrete([gid for gid in self.leituras if gid not in com_resposta], "sem resposta")
         texto = f"💬 Alguém respondeu em {len(com_resposta)} de {len(feitos)} grupo(s) consultado(s)."
         if erros:
@@ -523,10 +529,12 @@ class VisualizacoesDialog(QDialog):
                 motivo = self.thread_consulta.motivos.get(g["grupo_id"], "não consultado")
                 linhas.append([g["nome"], g["aluno"], f"⚠️ {motivo}"])
                 continue
-            respostas = self.leituras[g["grupo_id"]]
+            respostas, da_equipe = self.leituras[g["grupo_id"]]
             linhas.append([g["nome"], g["aluno"], "\n".join(
                 f"{nome} ({data.strftime('%d/%m %H:%M')}): {trecho}" for nome, data, trecho in respostas)
                 or "Ninguém respondeu"])
+            if da_equipe:
+                linhas[-1][2] += "\nEquipe da escola: " + self._nomes([(nome, data) for nome, data, _ in da_equipe])
         nova = _tabela(["Grupo", "Aluno", "Responderam"], linhas)
         nova.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         nova.setItemDelegate(_LinhaInteira(nova))
@@ -836,3 +844,338 @@ class AgendamentosDialog(QDialog):
             self.thread_listar.progresso.disconnect()
             self.thread_listar.concluido.disconnect()
         super().reject()
+
+
+# =============================================================================
+# EQUIPE DA ESCOLA
+# =============================================================================
+
+class EquipeDialog(QDialog):
+    """Lista de quem trabalha na escola. Aceito = a lista foi alterada e está em self.pessoas."""
+
+    def __init__(self, parent, pessoas):
+        super().__init__(parent)
+        self.pessoas = list(pessoas)
+        self.setWindowTitle("Equipe da escola")
+        self.resize(620, 520)
+
+        layout = QVBoxLayout(self)
+        titulo = QLabel("Equipe da escola")
+        titulo.setStyleSheet(estilo.STYLE_TITULO)
+        layout.addWidget(titulo)
+        explicacao = QLabel(
+            "Escreva a tag entre chaves na mensagem, como {maria}, e o app a troca pelo @ da pessoa ao enviar. "
+            "Quem participa do grupo é avisado pelo Telegram.\n\n"
+            "Quem está nesta lista não conta em \"Quem visualizou\" e \"Quem respondeu\": os lembretes vão para "
+            "os grupos em que nem o aluno nem a família viram ou responderam.")
+        explicacao.setWordWrap(True)
+        explicacao.setStyleSheet(f"color: {estilo.TEXTO_2};")
+        layout.addWidget(explicacao)
+
+        self.tabela = QTableWidget(0, 2)
+        self.tabela.setStyleSheet(ESTILO_TABELA)
+        self.tabela.setHorizontalHeaderLabels(["Tag", "@ no Telegram"])
+        self.tabela.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.tabela.verticalHeader().setVisible(False)
+        self.tabela.verticalHeader().setDefaultSectionSize(40)
+        self.tabela.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.tabela.setEditTriggers(QAbstractItemView.EditTrigger.DoubleClicked
+                                    | QAbstractItemView.EditTrigger.EditKeyPressed
+                                    | QAbstractItemView.EditTrigger.AnyKeyPressed)
+        for p in self.pessoas:
+            self._acrescentar(f"{{{p['tag']}}}", f"@{p['usuario']}")
+        layout.addWidget(self.tabela, 1)
+        dica_editar = QLabel("Para mudar uma tag ou um @, clique duas vezes nele.")
+        dica_editar.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
+        layout.addWidget(dica_editar)
+
+        botoes = QHBoxLayout()
+        self.botao_adicionar = QPushButton("Adicionar pessoa")
+        self.botao_adicionar.clicked.connect(self._adicionar)
+        self.botao_remover = QPushButton("Remover")
+        self.botao_remover.clicked.connect(self._remover)
+        cancelar = QPushButton("Cancelar")
+        cancelar.clicked.connect(self.reject)
+        self.botao_salvar = QPushButton("Salvar")
+        self.botao_salvar.setProperty("tipo", "primario")
+        self.botao_salvar.clicked.connect(self._salvar)
+        for botao in (self.botao_adicionar, self.botao_remover, None, cancelar, self.botao_salvar):
+            if botao is None:
+                botoes.addStretch(1)
+                continue
+            botao.setAutoDefault(False)  # o Enter termina a edição da linha, sem fechar a janela
+            botoes.addWidget(botao)
+        layout.addLayout(botoes)
+        self.tabela.itemSelectionChanged.connect(self._atualizar_botoes)
+        self._atualizar_botoes()
+
+    def _atualizar_botoes(self):
+        self.botao_remover.setEnabled(bool(self.tabela.selectionModel().selectedRows()))
+
+    def _acrescentar(self, tag, usuario):
+        linha = self.tabela.rowCount()
+        self.tabela.insertRow(linha)
+        self.tabela.setItem(linha, 0, QTableWidgetItem(tag))
+        self.tabela.setItem(linha, 1, QTableWidgetItem(usuario))
+        return linha
+
+    def _adicionar(self):
+        linha = self._acrescentar("", "")
+        self.tabela.setCurrentCell(linha, 0)
+        self.tabela.editItem(self.tabela.item(linha, 0))
+
+    def _remover(self):
+        for linha in sorted((i.row() for i in self.tabela.selectionModel().selectedRows()), reverse=True):
+            self.tabela.removeRow(linha)
+
+    def _salvar(self):
+        pessoas = [{"tag": equipe.limpar_tag(self.tabela.item(i, 0).text()),
+                    "usuario": equipe.limpar_usuario(self.tabela.item(i, 1).text())}
+                   for i in range(self.tabela.rowCount())]
+        pessoas = [p for p in pessoas if p["tag"] or p["usuario"]]  # linhas deixadas em branco
+        problema = equipe.problema(pessoas)
+        if problema:
+            QMessageBox.warning(self, "Equipe da escola", problema)
+            return
+        self.pessoas = pessoas
+        self.accept()
+
+
+# =============================================================================
+# ESPERANDO RESPOSTA
+# =============================================================================
+
+class RespostasDialog(QDialog):
+    """Grupos em que a família escreveu e ninguém da escola respondeu, de quem espera há mais tempo para
+    quem escreveu agora"""
+
+    dispensadas_mudaram = pyqtSignal()
+    PERIODOS = ((7, "Últimos 7 dias"), (30, "Últimos 30 dias"), (90, "Últimos 90 dias"))
+
+    def __init__(self, parent, telegram_client, loop, grupos, pessoas, dispensadas):
+        super().__init__(parent)
+        self.telegram_client = telegram_client
+        self.loop = loop
+        self.grupos = grupos
+        self.pessoas = pessoas
+        self.dispensadas = dispensadas  # {id do grupo (texto): id da mensagem}; alterado aqui mesmo
+        self.grupos_resposta = []       # ids escolhidos em "Responder pelo app"
+        self._achados = {}              # {grupo_id: resultado de respostas.consultar}
+        self._erros = []
+        self._desfazer_lista = []       # [(grupo_id, resultado, dispensa anterior)]
+        self._thread = None
+        self._consulta = 0              # descarta o resultado de uma consulta já substituída
+        self.linhas = []                # grupo de cada linha da tabela
+
+        self.setWindowTitle("Esperando resposta")
+        self.resize(1000, 620)
+        layout = QVBoxLayout(self)
+        topo = QHBoxLayout()
+        titulo = QLabel("Esperando resposta")
+        titulo.setStyleSheet(estilo.STYLE_TITULO)
+        topo.addWidget(titulo)
+        topo.addStretch(1)
+        self.combo_periodo = QComboBox()
+        for dias, texto in self.PERIODOS:
+            self.combo_periodo.addItem(texto, dias)
+        self.combo_periodo.setCurrentIndex(1)
+        self.combo_periodo.currentIndexChanged.connect(lambda _: self._listar())
+        topo.addWidget(self.combo_periodo)
+        layout.addLayout(topo)
+        self.label_status = QLabel("")
+        self.label_status.setWordWrap(True)
+        layout.addWidget(self.label_status)
+        self.tabela = _tabela([], [])
+        layout.addWidget(self.tabela, 1)
+        self.barra = QProgressBar()
+        self.barra.setTextVisible(False)
+        layout.addWidget(self.barra)
+        nota = QLabel("Aparecem os grupos em que alguém de fora da equipe escreveu e ninguém da escola respondeu. "
+                      "Um disparo para vários grupos feito neste computador não conta como resposta. Reações "
+                      "também não."
+                      + ("" if pessoas else "\n⚠️ A equipe está vazia: cadastre-a em \"Equipe\" para que as "
+                                            "mensagens dela não apareçam aqui."))
+        nota.setWordWrap(True)
+        nota.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
+        layout.addWidget(nota)
+
+        self.botao_atualizar = QPushButton("🔄 Atualizar")
+        self.botao_atualizar.clicked.connect(self._listar)
+        self.botao_desfazer = QPushButton("Desfazer")
+        self.botao_desfazer.setToolTip("Traz de volta o último grupo dispensado")
+        self.botao_desfazer.clicked.connect(self._desfazer)
+        self.botao_dispensar = QPushButton("Não precisa de resposta")
+        self.botao_dispensar.setToolTip("Tira o grupo desta lista. Ele volta se a família escrever de novo.")
+        self.botao_dispensar.clicked.connect(self._dispensar)
+        self.botao_abrir = QPushButton("Abrir no Telegram")
+        self.botao_abrir.clicked.connect(self._abrir_telegram)
+        self.botao_responder = QPushButton("Responder pelo app")
+        self.botao_responder.setProperty("tipo", "primario")
+        self.botao_responder.clicked.connect(self._responder)
+        fechar = QPushButton("Fechar")
+        fechar.clicked.connect(self.reject)
+        botoes = QHBoxLayout()
+        for botao in (self.botao_atualizar, self.botao_desfazer, None, self.botao_dispensar, self.botao_abrir,
+                      self.botao_responder, fechar):
+            if botao is None:
+                botoes.addStretch(1)
+                continue
+            botao.setAutoDefault(False)
+            botoes.addWidget(botao)
+        layout.addLayout(botoes)
+        self.finished.connect(lambda _: self._parar())
+        self._listar()
+
+    # ---------- Consulta ----------
+
+    def _parar(self):
+        self._consulta += 1
+        if isinstance(self._thread, PorGrupoThread):
+            self._thread.cancelado = True
+        self._thread = None
+
+    def _da_equipe(self, pessoa):
+        return equipe.eh_da_equipe(pessoa, self.pessoas)
+
+    def _dispensa(self, grupo_id):
+        return self.dispensadas.get(str(grupo_id), 0)
+
+    def _listar(self):
+        self._parar()
+        atual = self._consulta
+        self._achados, self._erros = {}, []
+        self._desfazer_lista = []
+        self._mostrar_tabela()
+        dias = self.combo_periodo.currentData()
+        disparos = respostas.Disparos(historico.carregar())
+        ignorados = {g["id"]: self._dispensa(g["id"]) for g in self.grupos}
+        self.label_status.setText("⏳ Procurando no Telegram os grupos com mensagens novas...")
+        self.barra.setRange(0, 0)  # sem porcentagem: é uma consulta só
+        self.barra.show()
+
+        def criar():
+            return respostas.candidatos(self.telegram_client.client, self.grupos, dias, self._da_equipe,
+                                        disparos, ignorados)
+
+        def ao_achar(candidatos, erro):
+            if atual != self._consulta:
+                return
+            if erro is not None:
+                self._terminar([f"{mensagens.explicar_erro(erro)}"], falhou=True)
+                return
+            if not candidatos:
+                self._terminar([])
+                return
+            self.label_status.setText(f"⏳ Lendo as últimas mensagens de {len(candidatos)} grupo(s)...")
+            self.barra.setRange(0, len(candidatos))
+            achados = self._achados
+
+            async def acao(client, entity, grupo):
+                gid = grupo["grupo_id"]
+                achado = await respostas.consultar(client, entity, gid, dias, self._da_equipe, disparos,
+                                                   ignorados.get(gid, 0))
+                if achado:
+                    achados[gid] = {**achado, "supergrupo": mensagens.eh_supergrupo(entity)}
+
+            entidades = {g["id"]: g["entity"] for g in self.grupos}
+            self._thread = PorGrupoThread(self.telegram_client, self.loop, candidatos, entidades, acao, (0.15, 0.3))
+            self._thread.progresso.connect(
+                lambda n, _: self.barra.setValue(n) if atual == self._consulta else None)
+            self._thread.concluido.connect(
+                lambda _, erros: self._terminar(erros) if atual == self._consulta else None)
+            self._thread.start()
+
+        self._thread = TarefaThread(self.telegram_client, self.loop, criar)
+        self._thread.concluida.connect(ao_achar)
+        self._thread.start()
+
+    def _terminar(self, erros, falhou=False):
+        self._thread = None
+        self.barra.hide()
+        self._erros = erros
+        self._mostrar_tabela()
+        if falhou:
+            self.label_status.setText(f"⚠️ Não foi possível consultar: {erros[0]}.\nClique em Atualizar para "
+                                      "tentar de novo.")
+            return
+        self._mostrar_total()
+
+    def _mostrar_total(self):
+        n = len(self._achados)
+        texto = ("🎉 Nenhum grupo esperando resposta neste período." if not n else
+                 "💬 1 grupo esperando resposta." if n == 1 else f"💬 {n} grupos esperando resposta.")
+        if self._erros:
+            texto = texto if n else "Nenhum grupo esperando resposta entre os que puderam ser consultados."
+            texto += f"\n⚠️ {len(self._erros)} grupo(s) não puderam ser consultados. Ex.: {self._erros[0]}"
+        self.label_status.setText(texto)
+
+    def _mostrar_tabela(self):
+        nomes = {g["id"]: g["nome"] for g in self.grupos}
+        self.linhas = sorted(self._achados, key=lambda gid: self._achados[gid]["desde"])
+        nova = _tabela(["Grupo", "Esperando", "Quem escreveu", "Mensagem"], [
+            [nomes[gid], respostas.ha_quanto_tempo(a["desde"]) + a["desde"].strftime("\n%d/%m %H:%M"),
+             ", ".join(a["quem"]), a["texto"]]
+            for gid, a in ((gid, self._achados[gid]) for gid in self.linhas)])
+        cabecalho = nova.horizontalHeader()
+        for coluna, peso in ((0, 260), (2, 180)):
+            cabecalho.setSectionResizeMode(coluna, QHeaderView.ResizeMode.Interactive)
+            nova.setColumnWidth(coluna, peso)
+        nova.setWordWrap(True)
+        nova.setItemDelegate(_LinhaInteira(nova))
+        self.tabela = _trocar(self.layout(), self.tabela, nova)
+        nova.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        nova.itemSelectionChanged.connect(self._atualizar_botoes)
+        self._atualizar_botoes()
+
+    # ---------- Ações ----------
+
+    def _escolhidos(self):
+        return [self.linhas[i.row()] for i in self.tabela.selectionModel().selectedRows()]
+
+    def _atualizar_botoes(self):
+        ids = self._escolhidos()
+        self.botao_dispensar.setEnabled(bool(ids))
+        # Um por vez: um envio para vários grupos é um disparo, que não conta como resposta
+        self.botao_responder.setEnabled(len(ids) == 1)
+        self.botao_responder.setToolTip("Escolha um grupo só" if len(ids) > 1 else
+                                        "Marca o grupo na tela de envio, para você escrever a resposta. "
+                                        "Nada é enviado ainda.")
+        abre = len(ids) == 1 and self._achados[ids[0]]["supergrupo"]
+        self.botao_abrir.setEnabled(abre)
+        self.botao_abrir.setToolTip(
+            "Abre a conversa no aplicativo do Telegram deste computador" if abre or not ids else
+            "Escolha um grupo só" if len(ids) > 1 else
+            "O Telegram não permite abrir este tipo de grupo por link. Procure-o no Telegram pelo nome.")
+        self.botao_desfazer.setVisible(bool(self._desfazer_lista))
+
+    def _dispensar(self):
+        for gid in self._escolhidos():
+            achado = self._achados.pop(gid)
+            self._desfazer_lista.append((gid, achado, self._dispensa(gid)))
+            self.dispensadas[str(gid)] = achado["ultimo_id"]
+        self.dispensadas_mudaram.emit()
+        self._mostrar_tabela()
+        self._mostrar_total()
+
+    def _desfazer(self):
+        gid, achado, anterior = self._desfazer_lista.pop()
+        if anterior:
+            self.dispensadas[str(gid)] = anterior
+        else:
+            self.dispensadas.pop(str(gid), None)
+        self._achados[gid] = achado
+        self.dispensadas_mudaram.emit()
+        self._mostrar_tabela()
+        self._mostrar_total()
+
+    def _abrir_telegram(self):
+        gid = self._escolhidos()[0]
+        entity = next(g["entity"] for g in self.grupos if g["id"] == gid)
+        link = f"tg://privatepost?channel={entity.id}&post={self._achados[gid]['ultimo_id']}"
+        if not QDesktopServices.openUrl(QUrl(link)):
+            QMessageBox.warning(self, "Abrir no Telegram", "O aplicativo do Telegram não foi encontrado neste "
+                                                           "computador.")
+
+    def _responder(self):
+        self.grupos_resposta = self._escolhidos()
+        self.accept()

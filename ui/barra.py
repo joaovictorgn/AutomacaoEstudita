@@ -17,6 +17,8 @@ _DESENHOS = {
     "enviar": "M21 3 10 14M21 3l-7 18-4-7-7-4z",
     "historico": "M12 7v5l3 2M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0",
     "agenda": "M5 5h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2zM3 10h18M8 3v4M16 3v4M9 15l2 2 4-4",
+    "respostas": "M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2h-7l-5 4v-4H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zM12 7.5v3.2l2 1.3",
+    "equipe": "M5 8a4 4 0 1 0 8 0 4 4 0 1 0-8 0M2 21v-1a6 6 0 0 1 6-6h2a6 6 0 0 1 6 6v1M16 4.2a4 4 0 0 1 0 7.6M18.5 14.6A6 6 0 0 1 22 20v1",
     "dados": "M3 6a2 2 0 0 1 2-2h4l2 3h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z",
     "exportar": "M12 15V3M7 8l5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
     "importar": "M12 3v12M7 10l5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
@@ -52,7 +54,7 @@ def icone(nome, cor=estilo.TEXTO_2, lado=20):
 
 
 def _estilo_item(ativo=False, recolhido=False, sub=False, alto=False, seta=False):
-    margem = ("9px 0px" if recolhido else f"8px {32 if seta else 12}px 8px 12px" if alto
+    margem = ("9px 0px" if recolhido else f"8px {30 if seta else 9}px 8px 9px" if alto
               else f"9px 12px 9px {38 if sub else 16}px")
     fundo, borda, cor, peso = ((estilo.AMARELO_SUAVE, estilo.AMARELO_FORTE, estilo.TEXTO, "bold") if ativo
                                else ("transparent", "transparent", estilo.TEXTO_2, "normal"))
@@ -107,6 +109,8 @@ class BarraNavegacao(QWidget):
         self.botao_enviar = QPushButton()  # a tela atual
         self.botao_historico = QPushButton()
         self.botao_agendamentos = QPushButton()
+        self.botao_respostas = QPushButton()
+        self.botao_equipe = QPushButton()
         self.botao_dados = QPushButton()
         self.menu_dados = QMenu(self)
         self.botao_dados.clicked.connect(self._ao_clicar_dados)
@@ -134,7 +138,8 @@ class BarraNavegacao(QWidget):
         self._externo.setContentsMargins(0, 0, 0, 0)
         self._fixos = (self.label_foto, self.label_usuario, self.label_detalhe, self.check_manter_grupos,
                        self.botao_atualizacao, self.botao_enviar, self.botao_historico, self.botao_agendamentos,
-                       self.botao_dados, self.label_conexao, self.botao_logout, self.botao_posicao)
+                       self.botao_respostas, self.botao_equipe, self.botao_dados, self.label_conexao,
+                       self.botao_logout, self.botao_posicao)
 
     # ---------- O que a tela principal informa ----------
 
@@ -225,7 +230,7 @@ class BarraNavegacao(QWidget):
         layout.addWidget(self.check_manter_grupos)
         layout.addStretch()
         for w in (self.botao_atualizacao, self.botao_enviar, self.botao_historico, self.botao_agendamentos,
-                  self.botao_dados, self.label_conexao, self.botao_logout):
+                  self.botao_respostas, self.botao_equipe, self.botao_dados, self.label_conexao, self.botao_logout):
             layout.addWidget(w)
 
     def _montar_lateral(self, layout):
@@ -246,8 +251,8 @@ class BarraNavegacao(QWidget):
         layout.addLayout(topo)
         layout.addSpacing(14)
 
-        for w in (self.botao_enviar, self.botao_historico, self.botao_agendamentos, self.botao_dados,
-                  *self._sub_dados):
+        for w in (self.botao_enviar, self.botao_historico, self.botao_agendamentos, self.botao_respostas,
+                  self.botao_equipe, self.botao_dados, *self._sub_dados):
             layout.addWidget(w)
         layout.addStretch(1)
 
@@ -315,13 +320,19 @@ class BarraNavegacao(QWidget):
         self.label_detalhe.setWordWrap(lateral)
         self.label_detalhe.setVisible(not fechada and bool(detalhe))
         self.check_manter_grupos.setVisible(not fechada)
+        # No alto, textos curtos: a barra precisa caber em telas de 1366 pixels
+        self.check_manter_grupos.setText("Lembrar seleção e filtros" if lateral else "Lembrar seleção")
 
         for botao, texto, nome_icone, dica in (
-                (self.botao_enviar, "Enviar mensagens", "enviar", ""),
+                (self.botao_enviar, "Enviar mensagens" if lateral else "Enviar", "enviar", ""),
                 (self.botao_historico, "Histórico", "historico",
                  "Disparos já feitos, quem recebeu e exportação para Excel"),
-                (self.botao_agendamentos, "Agendamentos", "agenda", "Ver e cancelar mensagens agendadas no Telegram"),
-                (self.botao_dados, "Dados", "dados", "Levar os modelos e o histórico para outro computador")):
+                (self.botao_agendamentos, "Agendamentos" if lateral else "Agenda", "agenda",
+                 "Ver e cancelar mensagens agendadas no Telegram"),
+                (self.botao_respostas, "Esperando resposta" if lateral else "Respostas", "respostas",
+                 "Grupos em que a família escreveu e ninguém da escola respondeu"),
+                (self.botao_equipe, "Equipe", "equipe", "Quem trabalha na escola e as tags que marcam cada pessoa"),
+                (self.botao_dados, "Dados", "dados", "Levar os modelos, o histórico e a equipe para outro computador")):
             ativo = botao is self.botao_enviar
             botao.setText("" if fechada else f"  {texto}" if lateral else f" {texto}")
             botao.setIcon(icone(nome_icone, estilo.TEXTO if ativo else estilo.TEXTO_2))

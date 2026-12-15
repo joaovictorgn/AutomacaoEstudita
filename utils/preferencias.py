@@ -32,6 +32,9 @@ PADRAO = {
     # Cópia semanal dos dados: pasta escolhida ("" = desligada), data da última cópia e o último erro
     "copia_automatica": {"pasta": "", "ultima": "", "erro": ""},
     "barra": {"lateral": False, "recolhida": False},  # posição da barra de navegação
+    # Grupos dispensados do painel "Esperando resposta": {id do grupo: id da última mensagem de então}.
+    # Uma mensagem nova da família põe o grupo de volta no painel
+    "respostas_dispensadas": {},
 }
 
 
@@ -58,6 +61,9 @@ def carregar():
             if isinstance(barra, dict):
                 for chave in prefs["barra"]:
                     prefs["barra"][chave] = barra.get(chave) is True
+            dispensadas = dados.get("respostas_dispensadas", {})
+            if isinstance(dispensadas, dict):
+                prefs["respostas_dispensadas"] = {g: i for g, i in dispensadas.items() if type(i) is int}
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:

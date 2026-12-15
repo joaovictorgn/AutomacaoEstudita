@@ -16,6 +16,7 @@ from datetime import datetime, timedelta
 
 from telethon import errors, functions
 from telethon.extensions import markdown
+from telethon.tl.types import Channel
 
 ITENS_POR_ALBUM = 10                     # limite do Telegram
 TAMANHO_MAX_FOTO = 10 * 1024 * 1024      # acima disso o Telegram só aceita como arquivo
@@ -177,6 +178,11 @@ async def _com_espera(chamada):
         return await chamada()
 
 
+def eh_supergrupo(entity):
+    """Só os supergrupos têm link para abrir a conversa no aplicativo do Telegram"""
+    return isinstance(entity, Channel)
+
+
 def _comparavel(texto):
     return " ".join((texto or "").split())
 
@@ -284,36 +290,40 @@ def _nome_pessoa(pessoa):
     return nome or (f"@{pessoa.username}" if getattr(pessoa, "username", None) else "Conta excluída")
 
 
-async def quem_respondeu(client, entity, envio, texto, limite=300):
+async def quem_respondeu(client, entity, envio, texto, da_equipe=lambda pessoa: False, limite=300):
     """
     Quem escreveu no grupo depois da mensagem (sem contar você e os bots). Olha até "limite"
     mensagens seguintes.
 
     Returns:
-        list: [(nome, data, começo da primeira mensagem da pessoa)], na ordem em que escreveram
+        tuple: (respostas da família, respostas da equipe da escola), cada uma como
+               [(nome, data, começo da primeira mensagem da pessoa)], na ordem em que escreveram
     """
     await localizar_enviada(client, entity, envio, texto)
-    respostas = {}
+    respostas, equipe, vistos = [], [], set()
     async for m in client.iter_messages(entity, min_id=max(envio["ids"]), reverse=True, limit=limite):
-        if getattr(m, "out", False) or getattr(m, "action", None) or m.sender_id in respostas:
+        if getattr(m, "out", False) or getattr(m, "action", None) or m.sender_id in vistos:
             continue  # suas mensagens, avisos do grupo ("fulano entrou") e quem já foi contado
         pessoa = await m.get_sender()
         if getattr(pessoa, "bot", False):
             continue
         trecho = " ".join((m.message or "").split()) or "(arquivo ou figurinha)"
-        respostas[m.sender_id] = (_nome_pessoa(pessoa) if pessoa else "Alguém que saiu do grupo",
-                                  m.date.astimezone(), trecho if len(trecho) <= 60 else trecho[:60] + "…")
-    return list(respostas.values())
+        vistos.add(m.sender_id)
+        (equipe if da_equipe(pessoa) else respostas).append((
+            _nome_pessoa(pessoa) if pessoa else "Alguém que saiu do grupo",
+            m.date.astimezone(), trecho if len(trecho) <= 60 else trecho[:60] + "…"))
+    return respostas, equipe
 
 
-async def quem_viu(client, entity, envio, texto):
+async def quem_viu(client, entity, envio, texto, da_equipe=lambda pessoa: False):
     """
     Quem já viu a mensagem no grupo. O Telegram só informa isso em grupos pequenos e por alguns
     dias depois do envio.
 
     Returns:
         tuple: ([(nome, data ou None)], [nomes de quem não viu] ou None se a lista de
-               participantes não puder ser consultada)
+               participantes não puder ser consultada, [(nome, data ou None)] da equipe da escola).
+               As duas primeiras listas não incluem a equipe.
     """
     await localizar_enviada(client, entity, envio, texto)
     leituras = await _com_espera(lambda: client(
@@ -326,7 +336,7 @@ async def quem_viu(client, entity, envio, texto):
         participantes = None
     pessoas = {p.id: p for p in participantes or []}
 
-    viram = []
+    viram, equipe = [], []
     for user_id, data in datas.items():
         pessoa = pessoas.get(user_id)
         if pessoa is None:
@@ -334,10 +344,11 @@ async def quem_viu(client, entity, envio, texto):
                 pessoa = await client.get_entity(user_id)
             except (ValueError, errors.RPCError):
                 pass
-        viram.append((_nome_pessoa(pessoa) if pessoa else "Alguém que saiu do grupo",
-                      data.astimezone() if data else None))
+        (equipe if da_equipe(pessoa) else viram).append((
+            _nome_pessoa(pessoa) if pessoa else "Alguém que saiu do grupo", data.astimezone() if data else None))
     if participantes is None:
-        return viram, None
+        return viram, None, equipe
     nao_viram = [_nome_pessoa(p) for p in participantes
-                 if p.id not in datas and not getattr(p, "is_self", False) and not getattr(p, "bot", False)]
-    return viram, nao_viram
+                 if p.id not in datas and not getattr(p, "is_self", False) and not getattr(p, "bot", False)
+                 and not da_equipe(p)]
+    return viram, nao_viram, equipe
