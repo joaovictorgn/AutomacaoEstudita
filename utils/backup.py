@@ -8,13 +8,17 @@ Não vão: o login e a sessão do Telegram (no outro computador, entra-se de nov
 
 Ao importar, nada do que já existe é apagado ou substituído: os modelos e os disparos do arquivo
 são somados aos deste computador.
+
+A cópia automática grava o mesmo arquivo, uma vez por semana, numa pasta escolhida pelo usuário
+(de preferência uma pasta do Google Drive ou do OneDrive), e guarda só as últimas cópias.
 """
 import json
 import os
+import re
 import shutil
 import uuid
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from config import VERSAO
 from utils import historico, ortografia, preferencias
@@ -32,6 +36,41 @@ class ArquivoInvalido(Exception):
 
 def nome_sugerido():
     return f"Dados_Automacao_Estudita_{datetime.now():%Y-%m-%d}.zip"
+
+
+PREFIXO_COPIA = "Copia_Automatica_Estudita_"
+_NOME_COPIA = re.compile(re.escape(PREFIXO_COPIA) + r"\d{4}-\d{2}-\d{2}\.zip$")
+COPIAS_GUARDADAS = 4
+DIAS_ENTRE_COPIAS = 7
+
+
+def copia_vencida(ultima, agora=None):
+    """True se já passou uma semana desde a última cópia automática (ou se nunca houve)"""
+    try:
+        data = datetime.fromisoformat(ultima)
+    except (TypeError, ValueError):
+        return True
+    return (agora or datetime.now()) - data >= timedelta(days=DIAS_ENTRE_COPIAS)
+
+
+def fazer_copia(pasta, modelos):
+    """Grava a cópia automática do dia na pasta e apaga as mais antigas. Retorna o caminho."""
+    if not os.path.isdir(pasta):
+        raise FileNotFoundError(f"a pasta {pasta} não foi encontrada")
+    caminho = os.path.join(pasta, f"{PREFIXO_COPIA}{datetime.now():%Y-%m-%d}.zip")
+    exportar(caminho, modelos)
+    apagar_copias_antigas(pasta)
+    return caminho
+
+
+def apagar_copias_antigas(pasta, guardar=COPIAS_GUARDADAS):
+    """Mantém só as cópias automáticas mais recentes. Não toca em nenhum outro arquivo da pasta."""
+    copias = sorted((n for n in os.listdir(pasta) if _NOME_COPIA.fullmatch(n)), reverse=True)
+    for nome in copias[guardar:]:
+        try:
+            os.remove(os.path.join(pasta, nome))
+        except OSError as e:
+            print(f"⚠️ Não foi possível apagar a cópia antiga {nome}: {e!r}")
 
 
 def _ler_json(caminho):

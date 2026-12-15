@@ -249,6 +249,26 @@ async def editar_envio(client, entity, envio, texto, novo_texto, previa=True):
         pass  # já está com esse texto
 
 
+def pode_fixar(entity):
+    """Diz, pelos dados do grupo que já estão no app (sem consultar o Telegram), se a sua conta pode
+    fixar mensagens nele. True ou False; None quando não dá para saber."""
+    if entity is None:
+        return None
+    if getattr(entity, "creator", False):
+        return True
+    direitos = getattr(entity, "admin_rights", None)
+    if direitos is not None and getattr(direitos, "pin_messages", False):
+        return True
+    if not hasattr(entity, "default_banned_rights"):  # conversa com uma pessoa: os dois podem fixar
+        return True
+    if getattr(entity, "broadcast", False):  # canal: só administradores com essa permissão
+        return False
+    proibicoes = [getattr(entity, "banned_rights", None), getattr(entity, "default_banned_rights", None)]
+    if any(r is not None and getattr(r, "pin_messages", False) for r in proibicoes):
+        return False
+    return True if proibicoes[1] is not None else None
+
+
 async def fixar(client, entity, id_mensagem):
     """Fixa a mensagem no topo do grupo, sem notificar os participantes"""
     await _com_espera(lambda: client.pin_message(entity, id_mensagem, notify=False))

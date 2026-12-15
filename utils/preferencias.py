@@ -29,6 +29,8 @@ PADRAO = {
     "grupos_selecionados": [],            # IDs dos grupos marcados (só usado se a opção acima estiver ligada)
     "filtros": {},                        # filtros e ordenação (só usado se a opção acima estiver ligada)
     "rascunho_mensagem": "",              # texto da caixa de mensagem ao fechar o app
+    # Cópia semanal dos dados: pasta escolhida ("" = desligada), data da última cópia e o último erro
+    "copia_automatica": {"pasta": "", "ultima": "", "erro": ""},
 }
 
 
@@ -46,6 +48,11 @@ def carregar():
             prefs["filtros"] = filtros if isinstance(filtros, dict) else {}
             rascunho = dados.get("rascunho_mensagem", "")
             prefs["rascunho_mensagem"] = rascunho if isinstance(rascunho, str) else ""
+            copia = dados.get("copia_automatica", {})
+            if isinstance(copia, dict):
+                for chave in prefs["copia_automatica"]:
+                    if isinstance(copia.get(chave), str):
+                        prefs["copia_automatica"][chave] = copia[chave]
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:

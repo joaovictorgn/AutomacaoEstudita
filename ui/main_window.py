@@ -6,10 +6,11 @@ import re
 import html
 import asyncio
 import random
+import copy
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
-from PyQt6.QtWidgets import (QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
+from PyQt6.QtWidgets import (QSystemTrayIcon, QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
                               QTextEdit, QLineEdit, QListWidget, QProgressBar,
                               QTabWidget, QFileDialog, QMessageBox, QComboBox,
                               QListWidgetItem, QCheckBox, QGroupBox, QApplication,
@@ -27,7 +28,7 @@ from telegram import conexao, mensagens
 from ui import corretor as corretor_ui
 from ui.tarefas import PorGrupoThread, TarefaThread
 from utils.group_manager import GroupManager
-from utils.icone import identificar_janela
+from utils.icone import icone_app, identificar_janela
 from utils import atualizacao, backup, erros, historico, preferencias
 from utils import telefone as fone
 from utils.erros import registrar as registrar_erro
@@ -256,6 +257,25 @@ class EnviarTesteThread(QThread):
                                          previa=self.previa)
 
 
+class CopiaAutomaticaThread(QThread):
+    """Grava a cópia semanal dos dados sem travar a tela (a pasta pode ser lenta, como a do Drive)"""
+    concluido = pyqtSignal(str, str)  # caminho do arquivo, erro ("" = deu certo)
+
+    def __init__(self, pasta, modelos):
+        super().__init__()
+        self.pasta = pasta
+        self.modelos = copy.deepcopy(modelos)
+
+    def run(self):
+        try:
+            self.concluido.emit(backup.fazer_copia(self.pasta, self.modelos), "")
+        except OSError as e:  # pasta sumida, disco cheio, Drive desconectado: só avisa, sem encher o erros.log
+            self.concluido.emit("", str(e) or e.__class__.__name__)
+        except Exception as e:
+            registrar_erro("Não foi possível fazer a cópia automática", e)
+            self.concluido.emit("", str(e) or e.__class__.__name__)
+
+
 class DisparoGruposThread(QThread):
     """Thread para disparo de mensagens com controles de pausa/cancelamento"""
 
@@ -418,6 +438,9 @@ class DisparoGruposThread(QThread):
 
     async def _fixar(self, client, grupo, envio):
         """Fixa a mensagem enviada. Se não der, ela continua enviada: só fica anotado o motivo."""
+        if mensagens.pode_fixar(grupo.get('entity')) is False:
+            self.nao_fixados[grupo['id']] = "sua conta não tem permissão para fixar mensagens neste grupo"
+            return
         try:
             await asyncio.sleep(0.5)
             await conexao.acompanhar(self.telegram_client_manager,
@@ -593,6 +616,9 @@ class MainWindow(QWidget):
         self.thread_carregamento = None
         self.thread_teste = None
         self.thread_atualizacao = None       # download da versão nova ("Atualizar agora")
+        self._bandeja = None                 # ícone na bandeja do Windows, criado no primeiro aviso
+        self.thread_copia = None             # cópia automática semanal dos dados
+        self._copia_falha_avisada = False
         self.thread_historico = None         # edição ou exclusão de um disparo do histórico
         self.falhas_ultimo = []              # grupos que falharam no último disparo (para reenviar)
         self._params_ultimo_disparo = None   # mensagem/datas/anexos do último disparo
@@ -670,32 +696,21 @@ class MainWindow(QWidget):
         self.iniciar_monitor()
 
         QTimer.singleShot(600, self.mostrar_avisos_iniciais)
+        # Cópia semanal: confere ao abrir e, para quem deixa o app aberto por dias, a cada 3 horas
+        QTimer.singleShot(8000, self.verificar_copia_automatica)
+        self._timer_copia = QTimer(self)
+        self._timer_copia.timeout.connect(self.verificar_copia_automatica)
+        self._timer_copia.start(3 * 60 * 60 * 1000)
 
         print("=" * 60)
         print("MainWindow.__init__ FINALIZADO")
         print("=" * 60)
-
-    def hideEvent(self, event):
-        """Detectar quando janela é escondida"""
-        print("=" * 60)
-        print("hideEvent CHAMADO!")
-        print("=" * 60)
-        import traceback
-        traceback.print_stack()
-        super().hideEvent(event)
 
     def closeEvent(self, event):
         """Sobrescrever evento de fechar para adicionar confirmação"""
         if self._fechar_sem_confirmar:
             event.accept()
             return
-
-        print("=" * 60)
-        print("closeEvent CHAMADO NA MAINWINDOW!")
-        print("=" * 60)
-
-        import traceback
-        traceback.print_stack()
 
         reply = QMessageBox.question(
             self,
@@ -708,6 +723,8 @@ class MainWindow(QWidget):
         if reply == QMessageBox.StandardButton.Yes:
             print("Usuário confirmou saída")
             self.salvar_preferencias()  # garante que a seleção atual foi gravada
+            if self._em_andamento(self.thread_copia):  # não deixa a cópia pela metade
+                self.thread_copia.wait(10000)
             if self._em_andamento(self.thread_atualizacao):  # download pela metade: desiste dele
                 self.thread_atualizacao.cancelar()
                 self.thread_atualizacao.wait(3000)
@@ -718,6 +735,8 @@ class MainWindow(QWidget):
 
     def fechar_sem_confirmar(self):
         """Fecha a janela depois do logout, que já foi confirmado"""
+        if self._em_andamento(self.thread_copia):  # não deixa a cópia pela metade
+            self.thread_copia.wait(10000)
         self._fechar_sem_confirmar = True
         self.close()
 
@@ -805,6 +824,8 @@ class MainWindow(QWidget):
         menu_dados = QMenu(self.botao_dados)
         menu_dados.addAction("Exportar dados...", self.exportar_dados)
         menu_dados.addAction("Importar dados...", self.importar_dados)
+        menu_dados.addSeparator()
+        menu_dados.addAction("Cópia automática semanal...", self.configurar_copia_automatica)
         self.botao_dados.setMenu(menu_dados)
         layout.addWidget(self.botao_dados)
 
@@ -2648,6 +2669,16 @@ class MainWindow(QWidget):
                                      ("🔗 Sem prévia de links", sem_previa)) if ativo]
         if opcoes:
             cabecalho += "\n".join(opcoes) + "\n"
+        if fixar:
+            sem_permissao = [g for g in selecionados if mensagens.pode_fixar(g.get('entity')) is False]
+            if sem_permissao:
+                nomes = "\n".join(f"   • {g['nome']}" for g in sem_permissao[:6])
+                if len(sem_permissao) > 6:
+                    nomes += f"\n   … e mais {len(sem_permissao) - 6}"
+                quantos = ("em nenhum dos grupos" if len(sem_permissao) == len(selecionados)
+                           else f"em {len(sem_permissao)} grupo(s)")
+                cabecalho += (f"⚠️ Sua conta não tem permissão para fixar {quantos}. A mensagem será "
+                              f"enviada, mas não fixada:\n{nomes}\n")
 
         texto_confirmacao = f"""{cabecalho}
 Mensagem:
@@ -2901,10 +2932,37 @@ Resumo:
             texto = "✅ Disparo concluído!"
         self.label_progresso.setText(texto)
         self.adicionar_log(texto)
+        self._notificar_fim(texto, n_ok, len(grupos), agendado)
 
         from ui.dialogos import ResultadoDialog
         if ResultadoDialog(self, grupos, agendado, interrompido).exec() == QDialog.DialogCode.Accepted:
             self.reenviar_falhas()
+
+    def _notificar_fim(self, texto, n_ok, n_grupos, agendado):
+        """Se a janela não está em primeiro plano, avisa no Windows que o disparo terminou
+        (e faz o ícone piscar na barra de tarefas)"""
+        if self.isActiveWindow() and not self.isMinimized():
+            return
+        QApplication.alert(self)
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        if self._bandeja is None:
+            self._bandeja = QSystemTrayIcon(icone_app(), self)
+            self._bandeja.setToolTip("Automação Estudita")
+            self._bandeja.messageClicked.connect(self._trazer_para_frente)
+            self._bandeja.activated.connect(lambda *_: self._trazer_para_frente())
+        titulo = texto.split(" ", 1)[1] if texto[:1] in "✅⚠⏹" else texto
+        acao = "agendada" if agendado else "enviada"
+        self._bandeja.show()
+        self._bandeja.showMessage(titulo, f"Mensagem {acao} em {n_ok} de {n_grupos} grupo(s). "
+                                  "Clique para ver o resultado.", icone_app(), 15000)
+        QTimer.singleShot(20000, self._bandeja.hide)  # o ícone sai da bandeja depois do aviso
+
+    def _trazer_para_frente(self):
+        if self.isMinimized():
+            self.showMaximized()
+        self.raise_()
+        self.activateWindow()
 
     # =============================================================================
     # TESTE: ENVIAR PARA MIM
@@ -3319,6 +3377,89 @@ Resumo:
         self.recarregar_combo_modelos(selecionar=self.combo_modelos.currentData())
         self.adicionar_log(f"💾 Dados importados de {caminho}")
         QMessageBox.information(self, "Importar dados", resumo)
+
+    def verificar_copia_automatica(self, agora_mesmo=False):
+        """Faz a cópia semanal se ela estiver ligada e já tiver passado uma semana"""
+        config = self.prefs["copia_automatica"]
+        if not config["pasta"] or self._em_andamento(self.thread_copia):
+            return
+        if not agora_mesmo and not backup.copia_vencida(config["ultima"]):
+            return
+        self.thread_copia = CopiaAutomaticaThread(config["pasta"], self.modelos)
+        self.thread_copia.concluido.connect(lambda caminho, erro: self._ao_copiar(caminho, erro, agora_mesmo))
+        self.thread_copia.start()
+
+    def _ao_copiar(self, caminho, erro, agora_mesmo):
+        config = self.prefs["copia_automatica"]
+        config["erro"] = erro
+        if not erro:
+            config["ultima"] = datetime.now().isoformat(timespec="seconds")
+        self.salvar_preferencias()
+        if erro:
+            self.adicionar_log(f"⚠️ A cópia automática dos dados não foi feita: {erro}")
+        else:
+            self.adicionar_log(f"💾 Cópia automática dos dados salva em {caminho}")
+        if agora_mesmo:
+            if erro:
+                QMessageBox.warning(self, "Cópia automática", f"Não foi possível fazer a cópia:\n{erro}")
+            else:
+                QMessageBox.information(self, "Cópia automática", f"Cópia salva em:\n{caminho}")
+        elif erro and not self._copia_falha_avisada and backup.copia_vencida(config["ultima"]) \
+                and self._dias_sem_copia() >= 2 * backup.DIAS_ENTRE_COPIAS:
+            self._copia_falha_avisada = True  # avisa uma vez por abertura do app
+            QMessageBox.warning(
+                self, "Cópia automática",
+                f"Há mais de {self._dias_sem_copia()} dias a cópia automática dos dados não é feita.\n\n"
+                f"Motivo: {erro}\n\nConfira a pasta em \"Dados\" > \"Cópia automática semanal\".")
+
+    def _dias_sem_copia(self):
+        try:
+            return (datetime.now() - datetime.fromisoformat(self.prefs["copia_automatica"]["ultima"])).days
+        except ValueError:
+            return 9999
+
+    def configurar_copia_automatica(self):
+        """Liga, muda a pasta ou desliga a cópia semanal dos dados"""
+        config = self.prefs["copia_automatica"]
+        if not config["pasta"]:
+            if not self._confirmar(
+                    "Cópia automática",
+                    "Uma vez por semana, o app vai salvar uma cópia dos modelos, do histórico e das palavras do "
+                    f"corretor numa pasta escolhida por você. Ficam guardadas as {backup.COPIAS_GUARDADAS} "
+                    "cópias mais recentes.\n\nDe preferência, escolha uma pasta do Google Drive ou do OneDrive: "
+                    "assim a cópia fica a salvo mesmo se o computador quebrar.\n\nEscolher a pasta agora?"):
+                return
+            self._escolher_pasta_copia()
+            return
+
+        ultima = (datetime.fromisoformat(config["ultima"]).strftime("%d/%m/%Y às %H:%M")
+                  if config["ultima"] else "nenhuma ainda")
+        texto = f"A cópia automática está ligada.\n\nPasta: {config['pasta']}\nÚltima cópia: {ultima}"
+        if config["erro"]:
+            texto += f"\n\n⚠️ A última tentativa falhou: {config['erro']}"
+        escolha = self._escolher(QMessageBox.Icon.Information, "Cópia automática", texto,
+                                 ["Fazer uma cópia agora", "Trocar a pasta", "Desligar"])
+        if escolha == "Fazer uma cópia agora":
+            if self._em_andamento(self.thread_copia):
+                QMessageBox.information(self, "Cópia automática", "Uma cópia já está sendo feita. Espere um pouco.")
+            else:
+                self.verificar_copia_automatica(agora_mesmo=True)
+        elif escolha == "Trocar a pasta":
+            self._escolher_pasta_copia()
+        elif escolha == "Desligar":
+            config.update(pasta="", ultima="", erro="")
+            self.salvar_preferencias()
+            self.adicionar_log("💾 Cópia automática desligada (as cópias já feitas continuam na pasta)")
+
+    def _escolher_pasta_copia(self):
+        config = self.prefs["copia_automatica"]
+        inicio = config["pasta"] or os.path.expanduser("~")
+        pasta = QFileDialog.getExistingDirectory(self, "Pasta da cópia automática", inicio)
+        if not pasta:
+            return
+        config.update(pasta=os.path.normpath(pasta), ultima="", erro="")
+        self.salvar_preferencias()
+        self.verificar_copia_automatica(agora_mesmo=True)  # a primeira cópia sai na hora
 
     def adicionar_log(self, mensagem):
         """Adiciona mensagem ao log"""
