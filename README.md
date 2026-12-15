@@ -2,6 +2,11 @@
 
 App de disparo e agendamento de mensagens em grupos do Telegram, usado na Escola Estudita.
 
+## Como usar
+
+- [Tutorial](https://skillful-whale-2fa.notion.site/436c1738173781eb9124ed32ab6d92c8): instalação, login, disparos, agendamentos, histórico e solução de problemas.
+- [O que mudou desde a versão 2.0](https://skillful-whale-2fa.notion.site/437c17381737815c8e57d6f91edee789): todos os recursos novos, por assunto.
+
 ## Instalar
 
 Baixe o arquivo `Instalar_Automacao_Estudita` da [última versão](https://github.com/joaovictorgn/AutomacaoEstudita/releases/latest) e abra-o. Não é preciso ter o Python nem senha de administrador.
