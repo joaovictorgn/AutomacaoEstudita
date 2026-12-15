@@ -280,7 +280,9 @@ class HistoricoDialog(QDialog):
         self.botao_reusar.setToolTip("Traz a mensagem, os anexos e os grupos deste disparo para a tela de envio")
         self.botao_reusar.clicked.connect(lambda: self._escolher("reusar"))
         self.botao_viram = QPushButton("👁 Quem visualizou")
-        self.botao_viram.clicked.connect(self._ver_visualizacoes)
+        self.botao_viram.clicked.connect(lambda: self._ver_visualizacoes(VisualizacoesDialog.VIRAM))
+        self.botao_responderam = QPushButton("💬 Quem respondeu")
+        self.botao_responderam.clicked.connect(lambda: self._ver_visualizacoes(VisualizacoesDialog.RESPONDERAM))
         self.botao_editar = QPushButton("✏️ Editar texto")
         self.botao_editar.clicked.connect(lambda: self._escolher("editar"))
         self.botao_desafixar = QPushButton("📌 Desafixar")
@@ -289,8 +291,8 @@ class HistoricoDialog(QDialog):
         self.botao_apagar = QPushButton("🗑 Apagar")
         self.botao_apagar.setProperty("tipo", "destrutivo")
         self.botao_apagar.clicked.connect(lambda: self._escolher("apagar"))
-        self.botoes_acao = (self.botao_reusar, self.botao_viram, self.botao_editar, self.botao_desafixar,
-                            self.botao_apagar)
+        self.botoes_acao = (self.botao_reusar, self.botao_viram, self.botao_responderam, self.botao_editar,
+                            self.botao_desafixar, self.botao_apagar)
         for botao in self.botoes_acao:
             botao.setAutoDefault(False)
             botao.setStyleSheet("QPushButton { padding: 8px 10px; }")
@@ -306,6 +308,9 @@ class HistoricoDialog(QDialog):
         self.botao_viram.setEnabled(tem_enviada)
         self.botao_viram.setToolTip("O Telegram informa isso em grupos pequenos e por cerca de 7 dias"
                                     if tem_enviada else "Não há mensagem enviada neste disparo")
+        self.botao_responderam.setEnabled(tem_enviada)
+        self.botao_responderam.setToolTip("Quem escreveu em cada grupo depois da mensagem"
+                                          if tem_enviada else "Não há mensagem enviada neste disparo")
         for botao in (self.botao_editar, self.botao_apagar):
             botao.setEnabled(bool(envios) and not self.ocupado)
             botao.setToolTip("Espere a operação em andamento terminar" if self.ocupado else
@@ -322,12 +327,16 @@ class HistoricoDialog(QDialog):
         self.disparo = self.disparos[self.lista.currentRow()]
         self.accept()
 
-    def _ver_visualizacoes(self):
+    def _ver_visualizacoes(self, modo):
         if conexao.sem_rede(self.telegram_client):
             QMessageBox.warning(self, "Sem conexão", "Você está sem internet. Tente de novo quando ela voltar.")
             return
-        VisualizacoesDialog(self, self.telegram_client, self.loop, self.entidades,
-                            self.disparos[self.lista.currentRow()]).exec()
+        consulta = VisualizacoesDialog(self, self.telegram_client, self.loop, self.entidades,
+                                       self.disparos[self.lista.currentRow()], modo)
+        if consulta.exec() == QDialog.DialogCode.Accepted and consulta.grupos_lembrete:
+            self.grupos_lembrete = consulta.grupos_lembrete
+            self.modo_lembrete = modo
+            self._escolher("lembrete")
 
     def _mostrar(self, indice):
         if indice < 0:
@@ -390,16 +399,23 @@ class HistoricoDialog(QDialog):
 # =============================================================================
 
 class VisualizacoesDialog(QDialog):
-    """Consulta no Telegram quem já viu a mensagem de um disparo, em cada grupo"""
+    """Consulta no Telegram, em cada grupo, quem já viu a mensagem de um disparo (modo "viram") ou
+    quem escreveu depois dela (modo "responderam"). Dali dá para preparar um lembrete para os grupos
+    em que ninguém viu ou ninguém respondeu."""
 
-    def __init__(self, parent, telegram_client, loop, entidades, disparo):
+    VIRAM, RESPONDERAM = "viram", "responderam"
+
+    def __init__(self, parent, telegram_client, loop, entidades, disparo, modo=VIRAM):
         super().__init__(parent)
-        self.leituras = {}  # {grupo_id: (viram, nao_viram)}
-        self.setWindowTitle("Quem visualizou")
+        self.modo = modo
+        self.leituras = {}  # {grupo_id: (viram, nao_viram)} ou {grupo_id: [respostas]}
+        self.grupos_lembrete = []  # ids escolhidos para o lembrete (ao fechar com o botão)
+        nome = "Quem visualizou" if modo == self.VIRAM else "Quem respondeu"
+        self.setWindowTitle(nome)
         self.resize(980, 600)
 
         layout = QVBoxLayout(self)
-        titulo = QLabel("Quem visualizou")
+        titulo = QLabel(nome)
         titulo.setStyleSheet(estilo.STYLE_TITULO)
         layout.addWidget(titulo)
         self.label_status = QLabel("")
@@ -411,11 +427,20 @@ class VisualizacoesDialog(QDialog):
         self.barra.setTextVisible(False)
         layout.addWidget(self.barra)
         nota = QLabel("Você não entra na conta. O Telegram só informa quem viu em grupos pequenos (até cerca "
-                      "de 100 pessoas) e por cerca de 7 dias depois do envio.")
+                      "de 100 pessoas) e por cerca de 7 dias depois do envio." if modo == self.VIRAM else
+                      "Conta quem escreveu qualquer coisa no grupo depois da mensagem (até 300 mensagens "
+                      "seguintes), sem contar você e os bots.")
         nota.setWordWrap(True)
         nota.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
         layout.addWidget(nota)
         botoes = QHBoxLayout()
+        self.botao_lembrete = QPushButton()
+        self.botao_lembrete.setAutoDefault(False)
+        self.botao_lembrete.setToolTip("Marca só esses grupos na tela de envio e deixa um texto de lembrete "
+                                       "pronto para você conferir. Nada é enviado ainda.")
+        self.botao_lembrete.clicked.connect(self._preparar_lembrete)
+        self.botao_lembrete.hide()
+        botoes.addWidget(self.botao_lembrete)
         botoes.addStretch(1)
         fechar = QPushButton("Fechar")
         fechar.clicked.connect(self.reject)
@@ -433,7 +458,8 @@ class VisualizacoesDialog(QDialog):
             envio = grupo["ultimo"]
             texto = GroupManager.personalizar_mensagem_grupo(
                 envio.get("texto", disparo["mensagem"]), grupo["aluno"])
-            self.leituras[grupo["grupo_id"]] = await mensagens.quem_viu(client, entity, envio, texto)
+            consulta = mensagens.quem_viu if modo == self.VIRAM else mensagens.quem_respondeu
+            self.leituras[grupo["grupo_id"]] = await consulta(client, entity, envio, texto)
 
         self.label_status.setText(f"⏳ Consultando {len(self.grupos)} grupo(s) no Telegram...")
         self.thread_consulta = PorGrupoThread(telegram_client, loop, self.grupos, entidades, acao, (0.3, 0.6))
@@ -446,7 +472,11 @@ class VisualizacoesDialog(QDialog):
 
     def _mostrar(self, feitos, erros):
         self.barra.hide()
+        if self.modo == self.RESPONDERAM:
+            self._mostrar_respostas(feitos, erros)
+            return
         vistos = {gid for gid, (viram, _) in self.leituras.items() if viram}
+        self._oferecer_lembrete([gid for gid in self.leituras if gid not in vistos], "em que ninguém viu")
         texto = f"👁 Vista por alguém em {len(vistos)} de {len(feitos)} grupo(s) consultado(s)."
         if erros:
             texto += f"   ⚠️ {len(erros)} não puderam ser consultados."
@@ -472,6 +502,42 @@ class VisualizacoesDialog(QDialog):
         self.tabela.deleteLater()
         self.tabela = nova
         nova.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)  # nomes em várias linhas
+
+    def _mostrar_respostas(self, feitos, erros):
+        com_resposta = {gid for gid, respostas in self.leituras.items() if respostas}
+        self._oferecer_lembrete([gid for gid in self.leituras if gid not in com_resposta], "sem resposta")
+        texto = f"💬 Alguém respondeu em {len(com_resposta)} de {len(feitos)} grupo(s) consultado(s)."
+        if erros:
+            texto += f"   ⚠️ {len(erros)} não puderam ser consultados."
+        self.label_status.setText(texto)
+
+        linhas = []
+        for g in sorted(self.grupos, key=lambda g: g["grupo_id"] in com_resposta):  # sem resposta primeiro
+            if g["grupo_id"] not in self.leituras:
+                motivo = self.thread_consulta.motivos.get(g["grupo_id"], "não consultado")
+                linhas.append([g["nome"], g["aluno"], f"⚠️ {motivo}"])
+                continue
+            respostas = self.leituras[g["grupo_id"]]
+            linhas.append([g["nome"], g["aluno"], "\n".join(
+                f"{nome} ({data.strftime('%d/%m %H:%M')}): {trecho}" for nome, data, trecho in respostas)
+                or "Ninguém respondeu"])
+        nova = _tabela(["Grupo", "Aluno", "Responderam"], linhas)
+        nova.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        nova.setItemDelegate(_LinhaInteira(nova))
+        self.layout().replaceWidget(self.tabela, nova)
+        self.tabela.deleteLater()
+        self.tabela = nova
+        nova.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+
+    def _oferecer_lembrete(self, ids, descricao):
+        self._ids_lembrete = ids
+        quantos = "o grupo" if len(ids) == 1 else f"os {len(ids)} grupos"
+        self.botao_lembrete.setText(f"🔔 Lembrete para {quantos} {descricao}")
+        self.botao_lembrete.setVisible(bool(ids))
+
+    def _preparar_lembrete(self):
+        self.grupos_lembrete = list(self._ids_lembrete)
+        self.accept()
 
     def reject(self):
         self.thread_consulta.cancelado = True

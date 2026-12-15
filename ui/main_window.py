@@ -18,7 +18,7 @@ from PyQt6.QtWidgets import (QSystemTrayIcon, QWidget, QPushButton, QLabel, QVBo
                               QSpinBox, QDateEdit, QInputDialog,
                               QScrollArea, QFrame, QTabBar, QDialog, QMenu, QProgressDialog)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QDate, QTime, QSize, QUrl
-from PyQt6.QtGui import (QDesktopServices, QFont, QImageReader, QPixmap, QTextCursor, QShortcut,
+from PyQt6.QtGui import (QColor, QPainter, QPainterPath, QDesktopServices, QFont, QImageReader, QPixmap, QTextCursor, QShortcut,
                          QKeySequence)
 
 from config import (INSTALADO, WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTERVALO_MAX, INTERVALO_MEDIO,
@@ -32,6 +32,7 @@ from utils.icone import icone_app, identificar_janela
 from utils import atualizacao, backup, erros, historico, preferencias
 from utils import telefone as fone
 from utils.erros import registrar as registrar_erro
+from utils.ortografia import corretor
 
 try:
     from ui import styles as estilo
@@ -599,6 +600,7 @@ class MainWindow(QWidget):
 
     logout_concluido = pyqtSignal()    # o AppController (main.py) volta para a tela de login
     _info_usuario = pyqtSignal(str)    # texto vindo da thread do Telegram
+    _foto_usuario = pyqtSignal(bytes, str)  # foto de perfil (vazia se não houver) e iniciais do nome
     _atualizacao = pyqtSignal(dict)    # versão nova encontrada (vem de outra thread)
     _conexao = pyqtSignal(str)         # estado novo da conexão (vem da thread do Telegram)
     _sessao_encerrada = pyqtSignal()   # a conta foi desconectada deste app pelo Telegram
@@ -783,8 +785,14 @@ class MainWindow(QWidget):
         layout = QHBoxLayout(widget)
         layout.setContentsMargins(15, 5, 15, 5)
 
-        # Informações do usuário (vazio por enquanto, pode adicionar depois)
-        self.label_usuario = QLabel("👤 Usuário conectado")
+        # Foto de perfil e nome da conta conectada
+        self.label_foto = QLabel()
+        self.label_foto.setFixedSize(self.TAMANHO_FOTO, self.TAMANHO_FOTO)
+        self.label_foto.setPixmap(self._avatar(None, ""))
+        self._foto_usuario.connect(lambda dados, iniciais: self.label_foto.setPixmap(self._avatar(dados, iniciais)))
+        layout.addWidget(self.label_foto)
+        layout.addSpacing(6)
+        self.label_usuario = QLabel("Usuário conectado")
         self.label_usuario.setStyleSheet("font-weight: bold;")
         self._info_usuario.connect(self.label_usuario.setText)
         layout.addWidget(self.label_usuario)
@@ -1192,15 +1200,57 @@ class MainWindow(QWidget):
 
                     # Priorizar telefone
                     if telefone:
-                        texto = f"👤 {nome} • 📱 {telefone}"
+                        texto = f"{nome} • 📱 {telefone}"
                     elif username:
-                        texto = f"👤 {nome} • {username}"
+                        texto = f"{nome} • {username}"
                     else:
-                        texto = f"👤 {nome}"
+                        texto = nome
 
                     self._info_usuario.emit(texto)  # a tela só pode ser alterada na thread principal
+                    iniciais = "".join(p[0] for p in nome.split()[:2]).upper()
+                    try:
+                        foto = await conexao.acompanhar(
+                            self.telegram_client,
+                            self.telegram_client.client.download_profile_photo(me, file=bytes))
+                    except Exception as e:
+                        print(f"⚠️ Não foi possível baixar a foto de perfil: {e!r}")
+                        foto = None
+                    self._foto_usuario.emit(foto or b"", iniciais)
         except Exception as e:
             print(f"⚠️ Erro ao buscar info do usuário: {e!r}")  # tenta de novo quando a conexão voltar
+
+    TAMANHO_FOTO = 30
+
+    def _avatar(self, dados, iniciais):
+        """Foto redonda; sem foto, um círculo amarelo com as iniciais (ou um boneco, antes de saber o nome)"""
+        escala = self.devicePixelRatioF() or 1
+        lado = round(self.TAMANHO_FOTO * escala)
+        resultado = QPixmap(lado, lado)
+        resultado.fill(Qt.GlobalColor.transparent)
+        foto = QPixmap()
+        if dados:
+            foto.loadFromData(dados)
+        pintor = QPainter(resultado)
+        pintor.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pintor.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        circulo = QPainterPath()
+        circulo.addEllipse(0, 0, lado, lado)
+        pintor.setClipPath(circulo)
+        if not foto.isNull():
+            foto = foto.scaled(lado, lado, Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                               Qt.TransformationMode.SmoothTransformation)
+            pintor.drawPixmap((lado - foto.width()) // 2, (lado - foto.height()) // 2, foto)
+        else:
+            pintor.fillRect(0, 0, lado, lado, QColor(estilo.AMARELO))
+            pintor.setPen(QColor(estilo.FUNDO))
+            fonte = QFont(self.font())
+            fonte.setBold(True)
+            fonte.setPixelSize(round(lado * (0.4 if iniciais else 0.5)))
+            pintor.setFont(fonte)
+            pintor.drawText(0, 0, lado, lado, Qt.AlignmentFlag.AlignCenter, iniciais or "👤")
+        pintor.end()
+        resultado.setDevicePixelRatio(escala)
+        return resultado
 
     def criar_tab_grupos(self):
         """Cria tab de disparo em grupos"""
@@ -2679,6 +2729,10 @@ class MainWindow(QWidget):
                            else f"em {len(sem_permissao)} grupo(s)")
                 cabecalho += (f"⚠️ Sua conta não tem permissão para fixar {quantos}. A mensagem será "
                               f"enviada, mas não fixada:\n{nomes}\n")
+        suspeitas = self._palavras_suspeitas(mensagem)
+        if suspeitas:
+            lista = ", ".join(suspeitas[:8]) + (f" e mais {len(suspeitas) - 8}" if len(suspeitas) > 8 else "")
+            cabecalho += f"✏️ Confira a ortografia: {lista}\n"
 
         texto_confirmacao = f"""{cabecalho}
 Mensagem:
@@ -2734,6 +2788,16 @@ Resumo:
         else:
             self.label_progresso.setText("Enviando mensagens...")
             self.adicionar_log(f"🚀 Disparo iniciado para {len(selecionados)} grupo(s)")
+
+    @staticmethod
+    def _palavras_suspeitas(texto):
+        """Palavras que o corretor sublinharia, sem repetir, na ordem do texto"""
+        vistas = []
+        for inicio, tamanho in corretor.erros(texto):
+            palavra = texto[inicio:inicio + tamanho]
+            if palavra.casefold() not in (v.casefold() for v in vistas):
+                vistas.append(palavra)
+        return vistas
 
     def _perguntar_horario(self, agora=None):
         """Envio na hora fora do horário comercial: oferece agendar para o início do dia.
@@ -3060,6 +3124,43 @@ Resumo:
         if avisos:
             QMessageBox.warning(self, "Usar de novo", "\n\n".join(avisos))
 
+    TEXTOS_LEMBRETE = {
+        "viram": "{nome}, passando para lembrar da mensagem acima 👆",
+        "responderam": "{nome}, conseguiu ver a mensagem acima? 👆",
+    }
+
+    def preparar_lembrete(self, ids_grupos, modo):
+        """Marca só os grupos escolhidos em "Quem visualizou"/"Quem respondeu" e deixa um texto de
+        lembrete na caixa, para o usuário conferir e enviar como de costume"""
+        if not self.todos_grupos:
+            QMessageBox.information(self, "Lembrete", "Espere a lista de grupos carregar e tente de novo.")
+            return
+        if (self.text_mensagem.toPlainText().strip() or self.anexos or self.ids_selecionados) and not self._confirmar(
+                "Lembrete", "Substituir a mensagem, os anexos e os grupos marcados agora pelo lembrete?"):
+            return
+        disponiveis = {g['id'] for g in self.todos_grupos}
+        pedidos = set(ids_grupos)
+        self.anexos = []
+        self.combo_modelos.setCurrentIndex(0)
+        self.text_mensagem.setPlainText(self.TEXTOS_LEMBRETE.get(modo, self.TEXTOS_LEMBRETE["viram"]))
+        self.ids_selecionados = pedidos & disponiveis
+        self.radio_imediato.setChecked(True)
+        self.check_fixar.setChecked(False)
+        self.check_sem_previa.setChecked(False)
+        self.atualizar_anexos()
+        self.abas_grupos.setCurrentIndex(self.ABA_MARCADOS)
+        self.atualizar_lista_grupos()
+        self.agendar_salvar_preferencias()
+        self.text_mensagem.setFocus()
+        self.text_mensagem.moveCursor(QTextCursor.MoveOperation.End)
+        texto = (f"🔔 Lembrete pronto para {len(self.ids_selecionados)} grupo(s). "
+                 "Confira o texto e os grupos e envie quando quiser.")
+        self.label_progresso.setText(texto)
+        self.adicionar_log(texto)
+        if pedidos - disponiveis:
+            QMessageBox.warning(self, "Lembrete", f"{len(pedidos - disponiveis)} grupo(s) não estão mais na "
+                                "sua lista e ficaram de fora.")
+
     def _executar_no_historico(self, grupos, acao, intervalo, rotulo, ao_concluir):
         """Roda uma edição ou exclusão em segundo plano, com o andamento na tela principal.
         "ao_concluir" recebe os ids dos grupos concluídos e grava o resultado no histórico."""
@@ -3294,7 +3395,8 @@ Resumo:
         dialogo = HistoricoDialog(self, self.telegram_client, self.loop, self.entidades(), self._ocupado)
         dialogo.exec()
         acoes = {"reusar": self.usar_de_novo, "editar": self.editar_disparo, "apagar": self.apagar_disparo,
-                 "desafixar": self.desafixar_disparo}
+                 "desafixar": self.desafixar_disparo,
+                 "lembrete": lambda d: self.preparar_lembrete(dialogo.grupos_lembrete, dialogo.modo_lembrete)}
         if dialogo.acao in acoes:
             acoes[dialogo.acao](dialogo.disparo)
 

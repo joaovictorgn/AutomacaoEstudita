@@ -1,3 +1,4 @@
-- Aviso do Windows quando um disparo termina e você está em outra janela; clique nele para ver o resultado.
-- Com "Fixar a mensagem nos grupos" marcado, a confirmação avisa em quais grupos sua conta não tem permissão para fixar.
-- Cópia automática semanal: em "Dados" > "Cópia automática semanal", escolha uma pasta (de preferência no Google Drive ou no OneDrive) e o app guarda lá, toda semana, uma cópia dos modelos, do histórico e do dicionário.
+- "Quem respondeu" no Histórico: mostra, em cada grupo, quem escreveu depois da mensagem, com os grupos sem resposta primeiro.
+- Lembrete: em "Quem visualizou" e "Quem respondeu", um botão marca só os grupos em que ninguém viu (ou ninguém respondeu) e deixa um texto de lembrete pronto para você conferir e enviar.
+- A confirmação do envio avisa as palavras com possível erro de digitação.
+- A foto de perfil da conta aparece ao lado do nome, na barra de cima.

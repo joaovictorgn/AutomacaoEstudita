@@ -284,6 +284,28 @@ def _nome_pessoa(pessoa):
     return nome or (f"@{pessoa.username}" if getattr(pessoa, "username", None) else "Conta excluída")
 
 
+async def quem_respondeu(client, entity, envio, texto, limite=300):
+    """
+    Quem escreveu no grupo depois da mensagem (sem contar você e os bots). Olha até "limite"
+    mensagens seguintes.
+
+    Returns:
+        list: [(nome, data, começo da primeira mensagem da pessoa)], na ordem em que escreveram
+    """
+    await localizar_enviada(client, entity, envio, texto)
+    respostas = {}
+    async for m in client.iter_messages(entity, min_id=max(envio["ids"]), reverse=True, limit=limite):
+        if getattr(m, "out", False) or getattr(m, "action", None) or m.sender_id in respostas:
+            continue  # suas mensagens, avisos do grupo ("fulano entrou") e quem já foi contado
+        pessoa = await m.get_sender()
+        if getattr(pessoa, "bot", False):
+            continue
+        trecho = " ".join((m.message or "").split()) or "(arquivo ou figurinha)"
+        respostas[m.sender_id] = (_nome_pessoa(pessoa) if pessoa else "Alguém que saiu do grupo",
+                                  m.date.astimezone(), trecho if len(trecho) <= 60 else trecho[:60] + "…")
+    return list(respostas.values())
+
+
 async def quem_viu(client, entity, envio, texto):
     """
     Quem já viu a mensagem no grupo. O Telegram só informa isso em grupos pequenos e por alguns
