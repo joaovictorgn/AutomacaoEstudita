@@ -5,16 +5,19 @@ No app instalado, o botão "Atualizar agora" baixa o instalador novo, confere se
 publicado (SHA-256 informado pelo GitHub), fecha o app e instala em segundo plano. O instalador abre o
 app de novo no final. Nada é baixado nem instalado sem o usuário clicar.
 """
+import ctypes
 import hashlib
 import json
+import msvcrt
 import os
 import re
 import subprocess
 import tempfile
 import threading
 import urllib.request
+from ctypes import wintypes
 
-from config import INSTALADO, REPOSITORIO, VERSAO
+from config import DATA_DIR, INSTALADO, REPOSITORIO, VERSAO
 
 URL_API = f"https://api.github.com/repos/{REPOSITORIO}/releases/latest"
 URL_REPOSITORIO = f"https://github.com/{REPOSITORIO}/"
@@ -80,8 +83,11 @@ def _instalador(arquivos):
 # =============================================================================
 # ATUALIZAR AGORA (app instalado)
 # =============================================================================
-PASTA_DOWNLOAD = os.path.join(tempfile.gettempdir(), "AutomacaoEstudita")
-ARQUIVO_LOG = os.path.join(PASTA_DOWNLOAD, "instalacao.log")
+# Cada download fica numa pasta nova, de nome imprevisível: outro programa não tem como deixar
+# arquivos preparados nela
+PREFIXO_PASTA = "AutomacaoEstudita_"
+_PASTA_ANTIGA = "AutomacaoEstudita"  # a pasta fixa usada até a 3.7
+ARQUIVO_LOG = os.path.join(DATA_DIR, "instalacao.log")  # para entender uma atualização que deu errado
 
 
 class AtualizacaoCancelada(Exception):
@@ -93,18 +99,21 @@ class ArquivoDiferente(Exception):
 
 
 def limpar_downloads():
-    """Apaga instaladores baixados antes (o que estiver em uso fica para a próxima vez).
-    O instalacao.log fica, para entender uma atualização que deu errado."""
+    """Apaga instaladores baixados antes (o que estiver em uso fica para a próxima vez)"""
+    temporaria = tempfile.gettempdir()
     try:
-        nomes = os.listdir(PASTA_DOWNLOAD)
+        pastas = [n for n in os.listdir(temporaria)
+                  if n == _PASTA_ANTIGA or re.fullmatch(re.escape(PREFIXO_PASTA) + r"[a-z0-9_]{8}", n)]
     except OSError:
         return
-    for nome in nomes:
-        if nome.lower().endswith((".exe", ".parcial")):
-            try:
-                os.remove(os.path.join(PASTA_DOWNLOAD, nome))
-            except OSError:
-                pass
+    for pasta in (os.path.join(temporaria, n) for n in pastas):
+        try:
+            for nome in os.listdir(pasta):
+                if nome.lower().endswith((".exe", ".parcial")) or nome == "instalacao.log":
+                    os.remove(os.path.join(pasta, nome))
+            os.rmdir(pasta)  # só apaga se estiver vazia
+        except OSError:
+            pass
 
 
 def baixar(instalador, progresso=None, cancelado=lambda: False, tentativas=2):
@@ -121,8 +130,7 @@ def baixar(instalador, progresso=None, cancelado=lambda: False, tentativas=2):
 
 def _baixar(instalador, progresso, cancelado):
     limpar_downloads()
-    os.makedirs(PASTA_DOWNLOAD, exist_ok=True)
-    destino = os.path.join(PASTA_DOWNLOAD, os.path.basename(instalador["nome"]))
+    destino = os.path.join(tempfile.mkdtemp(prefix=PREFIXO_PASTA), os.path.basename(instalador["nome"]))
     parcial = destino + ".parcial"
     total, baixados, soma = instalador["tamanho"], 0, hashlib.sha256()
     pedido = urllib.request.Request(instalador["url"], headers={"User-Agent": "AutomacaoEstudita"})
@@ -155,12 +163,29 @@ def _baixar(instalador, progresso, cancelado):
     return destino
 
 
-def instalar(caminho):
-    """Abre o instalador sem perguntas. Ele espera o app fechar, instala e o abre de novo
-    (opção /ATUALIZAR=1, em instalador/instalador.iss). Quem chama deve fechar o app em seguida."""
+def _abrir_travado(caminho):
+    """Abre para leitura sem deixar que outro programa altere, troque ou apague o arquivo enquanto isso"""
+    criar = ctypes.WinDLL("kernel32", use_last_error=True).CreateFileW
+    criar.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                      wintypes.DWORD, wintypes.HANDLE]
+    criar.restype = wintypes.HANDLE
+    LER, COMPARTILHAR_LEITURA, JA_EXISTE = 0x80000000, 1, 3
+    alca = criar(caminho, LER, COMPARTILHAR_LEITURA, None, JA_EXISTE, 0, None)
+    if alca == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return open(msvcrt.open_osfhandle(alca, os.O_RDONLY | os.O_BINARY), "rb")
+
+
+def instalar(caminho, sha256):
+    """Confere o instalador de novo e o abre sem perguntas. Ele espera o app fechar, instala e o abre
+    outra vez (opção /ATUALIZAR=1, em instalador/instalador.iss). Quem chama deve fechar o app em seguida."""
     flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
-    subprocess.Popen([caminho, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/ATUALIZAR=1",
-                      f"/LOG={ARQUIVO_LOG}"], close_fds=True, creationflags=flags, cwd=PASTA_DOWNLOAD)
+    with _abrir_travado(caminho) as f:  # continua travado até o instalador abrir
+        if hashlib.file_digest(f, "sha256").hexdigest() != sha256:
+            raise ArquivoDiferente("o instalador foi alterado depois de baixado")
+        subprocess.Popen([caminho, "/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/SP-", "/ATUALIZAR=1",
+                          f"/LOG={ARQUIVO_LOG}"], close_fds=True, creationflags=flags,
+                         cwd=os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32"))
 
 
 def verificar_em_segundo_plano(ao_encontrar):

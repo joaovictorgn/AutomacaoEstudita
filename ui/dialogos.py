@@ -67,6 +67,15 @@ def _tabela(colunas, linhas):
     return tabela
 
 
+def _trocar(layout, antiga, nova):
+    """Põe a tabela nova no lugar da antiga. O deleteLater só age depois que a janela fecha, então a
+    antiga precisa sair da tela já; senão, fica por cima dos outros itens."""
+    layout.replaceWidget(antiga, nova)
+    antiga.hide()
+    antiga.deleteLater()
+    return nova
+
+
 class _LinhaInteira(QStyledItemDelegate):
     """Reserva espaço para o texto inteiro. A medida do Qt ignora o espaçamento definido no estilo
     e, quando o texto passa por pouco da largura, corta a última linha."""
@@ -369,9 +378,7 @@ class HistoricoDialog(QDialog):
         nova = _tabela(["Grupo", "Aluno", "Situação", "Motivo / aviso"],
                        [[g["nome"], g["aluno"], historico.situacao(g, agendado), g["erro"] or g.get("aviso", "")]
                         for g in grupos])
-        self.painel.layout().replaceWidget(self.tabela, nova)
-        self.tabela.deleteLater()
-        self.tabela = nova
+        self.tabela = _trocar(self.painel.layout(), self.tabela, nova)
 
     def _exportar(self, disparos):
         sugestao = f"disparos_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
@@ -498,9 +505,7 @@ class VisualizacoesDialog(QDialog):
         nova = _tabela(["Grupo", "Viram", "Ainda não viram"], linhas)
         nova.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         nova.setItemDelegate(_LinhaInteira(nova))
-        self.layout().replaceWidget(self.tabela, nova)
-        self.tabela.deleteLater()
-        self.tabela = nova
+        self.tabela = _trocar(self.layout(), self.tabela, nova)
         nova.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)  # nomes em várias linhas
 
     def _mostrar_respostas(self, feitos, erros):
@@ -524,9 +529,7 @@ class VisualizacoesDialog(QDialog):
         nova = _tabela(["Grupo", "Aluno", "Responderam"], linhas)
         nova.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         nova.setItemDelegate(_LinhaInteira(nova))
-        self.layout().replaceWidget(self.tabela, nova)
-        self.tabela.deleteLater()
-        self.tabela = nova
+        self.tabela = _trocar(self.layout(), self.tabela, nova)
         nova.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
 
     def _oferecer_lembrete(self, ids, descricao):

@@ -31,6 +31,7 @@ PADRAO = {
     "rascunho_mensagem": "",              # texto da caixa de mensagem ao fechar o app
     # Cópia semanal dos dados: pasta escolhida ("" = desligada), data da última cópia e o último erro
     "copia_automatica": {"pasta": "", "ultima": "", "erro": ""},
+    "barra": {"lateral": False, "recolhida": False},  # posição da barra de navegação
 }
 
 
@@ -53,6 +54,10 @@ def carregar():
                 for chave in prefs["copia_automatica"]:
                     if isinstance(copia.get(chave), str):
                         prefs["copia_automatica"][chave] = copia[chave]
+            barra = dados.get("barra", {})
+            if isinstance(barra, dict):
+                for chave in prefs["barra"]:
+                    prefs["barra"][chave] = barra.get(chave) is True
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:

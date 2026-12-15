@@ -10,13 +10,13 @@ import copy
 import unicodedata
 from datetime import datetime, timedelta, timezone
 
-from PyQt6.QtWidgets import (QSystemTrayIcon, QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
+from PyQt6.QtWidgets import (QBoxLayout, QSystemTrayIcon, QWidget, QPushButton, QLabel, QVBoxLayout, QHBoxLayout,
                               QTextEdit, QLineEdit, QListWidget, QProgressBar,
                               QTabWidget, QFileDialog, QMessageBox, QComboBox,
                               QListWidgetItem, QCheckBox, QGroupBox, QApplication,
                               QDateTimeEdit, QRadioButton, QButtonGroup, QSizePolicy,
                               QSpinBox, QDateEdit, QInputDialog,
-                              QScrollArea, QFrame, QTabBar, QDialog, QMenu, QProgressDialog)
+                              QScrollArea, QFrame, QTabBar, QDialog, QProgressDialog)
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QDateTime, QDate, QTime, QSize, QUrl
 from PyQt6.QtGui import (QColor, QPainter, QPainterPath, QDesktopServices, QFont, QImageReader, QPixmap, QTextCursor, QShortcut,
                          QKeySequence)
@@ -26,6 +26,7 @@ from config import (INSTALADO, WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTER
 from controllers.message_controller import MessageController
 from telegram import conexao, mensagens
 from ui import corretor as corretor_ui
+from ui.barra import BarraNavegacao
 from ui.tarefas import PorGrupoThread, TarefaThread
 from utils.group_manager import GroupManager
 from utils.icone import icone_app, identificar_janela
@@ -79,6 +80,14 @@ def telegram_para_html(texto):
 
     texto = texto.replace("\n", "<br>")
     return re.sub(r"(\d+)", lambda m: protegidos[int(m.group(1))], texto)
+
+
+def deixar_encolher(combo, minimo):
+    """Em janelas estreitas (ou com a barra na lateral), a lista encolhe até "minimo" pixels em vez de
+    empurrar o resto da tela para fora. Aberta, ela mostra os textos inteiros."""
+    combo.setMinimumWidth(minimo)
+    combo.setStyleSheet("QComboBox { padding: 8px 2px 8px 10px; } QComboBox::drop-down { width: 22px; }")
+    combo.view().setTextElideMode(Qt.TextElideMode.ElideNone)
 
 
 def estilo_lista():
@@ -628,6 +637,8 @@ class MainWindow(QWidget):
         self._id_historico = None            # registro do último disparo no histórico
         self._fechar_sem_confirmar = False   # True ao sair da conta
         self._sessao_perdida_avisada = False
+        self._apagar_dados_ao_sair = False
+        self._nao_salvar = False             # True depois de apagar os dados ao sair
         self._erro_preferencias_avisado = False
         self._ano_inicial = None             # ano de filtro salvo, aplicado quando os anos carregarem
         self.todos_grupos = []
@@ -754,100 +765,53 @@ class MainWindow(QWidget):
         self.text_logs.setVisible(False)
 
         # Layout principal
-        layout_principal = QVBoxLayout()
+        layout_principal = QBoxLayout(QBoxLayout.Direction.TopToBottom)
 
-        # ADICIONAR BARRA SUPERIOR (NOVO!)
-        barra_superior = self.criar_barra_superior()
-        layout_principal.addWidget(barra_superior)
+        layout_principal.addWidget(self.criar_barra())
 
         # Conteúdo direto sem tabs
         conteudo = self.criar_tab_grupos()
-        layout_principal.addWidget(conteudo)
+        layout_principal.addWidget(conteudo, 1)
 
         self.setLayout(layout_principal)
+        self._posicionar_barra()
 
         self.restaurar_filtros()  # filtros/ordenação salvos (se a opção "lembrar" estiver ligada)
 
         print("Interface da MainWindow criada com sucesso!")
 
-    def criar_barra_superior(self):
-        """Cria barra superior com informações do usuário e logout"""
-        widget = QWidget()
-        widget.setObjectName("barraSuperior")
-        widget.setStyleSheet(f"""
-            #barraSuperior {{
-                background-color: {estilo.CARD};
-                border: 1px solid {estilo.BORDA};
-                border-radius: 12px;
-            }}
-        """)
+    def criar_barra(self):
+        """Barra de navegação, no alto ou na lateral (ver ui/barra.py)"""
+        self.barra = barra = BarraNavegacao(self, self._avatar, **self.prefs["barra"])
+        # Os botões continuam acessíveis pela janela, que é quem sabe o que cada um faz
+        for nome in ("label_foto", "label_usuario", "check_manter_grupos", "botao_atualizacao", "botao_historico",
+                     "botao_agendamentos", "botao_dados", "label_conexao", "botao_logout"):
+            setattr(self, nome, getattr(barra, nome))
 
-        layout = QHBoxLayout(widget)
-        layout.setContentsMargins(15, 5, 15, 5)
-
-        # Foto de perfil e nome da conta conectada
-        self.label_foto = QLabel()
-        self.label_foto.setFixedSize(self.TAMANHO_FOTO, self.TAMANHO_FOTO)
-        self.label_foto.setPixmap(self._avatar(None, ""))
-        self._foto_usuario.connect(lambda dados, iniciais: self.label_foto.setPixmap(self._avatar(dados, iniciais)))
-        layout.addWidget(self.label_foto)
-        layout.addSpacing(6)
-        self.label_usuario = QLabel("Usuário conectado")
-        self.label_usuario.setStyleSheet("font-weight: bold;")
-        self._info_usuario.connect(self.label_usuario.setText)
-        layout.addWidget(self.label_usuario)
-
-        layout.addSpacing(20)
-
-        # Lembrar os grupos selecionados e os filtros ao fechar o app
-        self.check_manter_grupos = QCheckBox("Lembrar seleção e filtros")
-        self.check_manter_grupos.setToolTip(
-            "Ao fechar e abrir o app, os grupos marcados, os filtros e a ordenação continuam como estavam"
-        )
+        self._foto_usuario.connect(barra.mostrar_foto)
+        self._info_usuario.connect(barra.mostrar_usuario)
         self.check_manter_grupos.setChecked(self.prefs["manter_grupos_selecionados"])  # antes de conectar
         self.check_manter_grupos.toggled.connect(self.ao_alternar_manter_grupos)
-        layout.addWidget(self.check_manter_grupos)
-
-        layout.addStretch()
-
-        # Só aparece quando há versão nova
-        self.botao_atualizacao = QPushButton()
-        self.botao_atualizacao.setProperty("tipo", "suave")
-        self.botao_atualizacao.setVisible(False)
         self.botao_atualizacao.clicked.connect(self.mostrar_atualizacao)
-        layout.addWidget(self.botao_atualizacao)
-
-        self.botao_historico = QPushButton("📜 Histórico")
-        self.botao_historico.setToolTip("Disparos já feitos, quem recebeu e exportação para Excel")
         self.botao_historico.clicked.connect(self.abrir_historico)
-        layout.addWidget(self.botao_historico)
-
-        self.botao_agendamentos = QPushButton("📅 Agendamentos")
-        self.botao_agendamentos.setToolTip("Ver e cancelar mensagens agendadas no Telegram")
         self.botao_agendamentos.clicked.connect(self.abrir_agendamentos)
-        layout.addWidget(self.botao_agendamentos)
-
-        self.botao_dados = QPushButton("💾 Dados ▾")
-        self.botao_dados.setToolTip("Levar os modelos e o histórico para outro computador")
-        menu_dados = QMenu(self.botao_dados)
-        menu_dados.addAction("Exportar dados...", self.exportar_dados)
-        menu_dados.addAction("Importar dados...", self.importar_dados)
-        menu_dados.addSeparator()
-        menu_dados.addAction("Cópia automática semanal...", self.configurar_copia_automatica)
-        self.botao_dados.setMenu(menu_dados)
-        layout.addWidget(self.botao_dados)
-
-        self.label_conexao = QLabel()
-        self.mostrar_estado_conexao(conexao.CONECTANDO)
-        layout.addWidget(self.label_conexao)
-
-        # Botão de logout
-        self.botao_logout = QPushButton("🚪 Sair")
-        self.botao_logout.setProperty("tipo", "perigo")
         self.botao_logout.clicked.connect(self.confirmar_logout)
-        layout.addWidget(self.botao_logout)
+        barra.acao_dados("Exportar dados...", "exportar", self.exportar_dados)
+        barra.acao_dados("Importar dados...", "importar", self.importar_dados)
+        barra.acao_dados("Cópia automática semanal...", "copia", self.configurar_copia_automatica)
+        self.mostrar_estado_conexao(conexao.CONECTANDO)
+        barra.montar()
+        barra.posicao_mudou.connect(self._ao_mover_barra)
+        return barra
 
-        return widget
+    def _ao_mover_barra(self):
+        self._posicionar_barra()
+        self.prefs["barra"] = {"lateral": self.barra.lateral, "recolhida": self.barra.recolhida}
+        self.salvar_preferencias()
+
+    def _posicionar_barra(self):
+        self.layout().setDirection(QBoxLayout.Direction.LeftToRight if self.barra.lateral
+                                   else QBoxLayout.Direction.TopToBottom)
 
     # =============================================================================
     # CONEXÃO
@@ -873,11 +837,7 @@ class MainWindow(QWidget):
 
     def mostrar_estado_conexao(self, estado):
         texto, cor, fundo, explicacao = self.ESTADOS_CONEXAO[estado]
-        self.label_conexao.setText(f"● {texto}")
-        self.label_conexao.setToolTip(explicacao)
-        self.label_conexao.setStyleSheet(
-            f"color: {cor}; background-color: {fundo}; border-radius: 12px; padding: 6px 12px; "
-            "font-weight: bold;")
+        self.barra.mostrar_conexao(texto, cor, fundo, explicacao)
 
     def ao_mudar_conexao(self, estado):
         """Atualiza o indicador e, quando a conexão volta, refaz o que ficou faltando"""
@@ -938,8 +898,7 @@ class MainWindow(QWidget):
     def ao_encontrar_atualizacao(self, dados):
         """Mostra o aviso na barra superior, sem interromper o que o usuário está fazendo"""
         self._dados_atualizacao = dados
-        self.botao_atualizacao.setText(f"⬆ Versão {dados['versao']} disponível")
-        self.botao_atualizacao.setVisible(True)
+        self.barra.mostrar_atualizacao(dados["versao"])
 
     def mostrar_atualizacao(self):
         """Mostra as novidades e, se o usuário quiser, abre o download no navegador"""
@@ -1019,8 +978,8 @@ class MainWindow(QWidget):
                                     "Clique em atualizar de novo quando ele terminar.")
             return
         try:
-            atualizacao.instalar(caminho)
-        except OSError as e:
+            atualizacao.instalar(caminho, dados["instalador"]["sha256"])
+        except (OSError, atualizacao.ArquivoDiferente) as e:
             registrar_erro("Não foi possível abrir o instalador", e)
             QMessageBox.warning(self, "Atualizar agora", f"Não foi possível abrir o instalador:\n{e}")
             return
@@ -1085,6 +1044,8 @@ class MainWindow(QWidget):
     def salvar_preferencias(self):
         """Grava as preferências em preferencias.json (%APPDATA%)"""
         self._timer_salvar.stop()
+        if self._nao_salvar:  # os dados acabaram de ser apagados, a pedido do usuário
+            return
         manter = self.check_manter_grupos.isChecked()
         self.prefs["manter_grupos_selecionados"] = manter
         self.prefs["grupos_selecionados"] = list(self.ids_selecionados) if manter else []
@@ -1110,24 +1071,40 @@ class MainWindow(QWidget):
             QMessageBox.warning(self, "Atenção", "Espere a operação em andamento terminar antes de sair.")
             return
 
-        resposta = QMessageBox.question(
-            self,
-            "Confirmar Logout",
+        sair, apagar_dados = self._perguntar_saida()
+        if sair:
+            self.fazer_logout(apagar_dados=apagar_dados)
+
+    def _perguntar_saida(self):
+        """Retorna (quer sair, quer apagar também os dados deste computador)"""
+        caixa = QMessageBox(
+            QMessageBox.Icon.Question, "Sair da conta",
             "Deseja realmente sair?\n\nVocê precisará fazer login novamente."
             + ("\n\nVocê está sem conexão: não será possível encerrar a sessão no Telegram agora."
                if conexao.sem_rede(self.telegram_client) else ""),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
+        caixa.setTextFormat(Qt.TextFormat.PlainText)
+        caixa.setDefaultButton(QMessageBox.StandardButton.No)
+        apagar = QCheckBox("Apagar também os modelos, o histórico e o rascunho deste computador")
+        apagar.setToolTip("Marque se outra pessoa vai usar este computador. Não dá para desfazer.\n"
+                          "As mensagens continuam no Telegram, e as cópias automáticas já feitas continuam na pasta.")
+        caixa.setCheckBox(apagar)
+        sair = caixa.exec() == QMessageBox.StandardButton.Yes
+        if sair and apagar.isChecked() and not self._confirmar(
+                "Apagar os dados", "Os modelos (com os anexos), o histórico de disparos, o rascunho, as preferências e "
+                "as palavras do corretor serão apagados deste computador. Não dá para desfazer.\n\n"
+                "Se quiser guardar uma cópia, escolha Não e use \"Dados\" > \"Exportar dados\" antes.\n\n"
+                "Apagar e sair?"):
+            return False, False
+        return sair, sair and apagar.isChecked()
 
-        if resposta == QMessageBox.StandardButton.Yes:
-            self.fazer_logout()
-
-    def fazer_logout(self, sessao_encerrada=False):
+    def fazer_logout(self, sessao_encerrada=False, apagar_dados=False):
         """Encerra a sessão no Telegram (em segundo plano) e depois conclui a saída"""
+        self._apagar_dados_ao_sair = apagar_dados
+        self._timer_copia.stop()  # depois de sair, esta janela não faz mais cópias
         self.salvar_preferencias()
         self.setEnabled(False)
-        self.botao_logout.setText("⏳ Saindo...")
+        self.barra.mostrar_saindo()
         monitor = getattr(self.telegram_client, "monitor", None)
         sem_rede = conexao.sem_rede(self.telegram_client)
         if monitor:
@@ -1150,7 +1127,7 @@ class MainWindow(QWidget):
 
     def _concluir_logout(self, encerrada):
         """Apaga os dados de acesso e volta para a tela de login"""
-        from config import arquivos_de_acesso
+        from config import apagar_dados_pessoais, arquivos_de_acesso
 
         self.setEnabled(True)
         nao_removidos = []
@@ -1162,6 +1139,14 @@ class MainWindow(QWidget):
             except OSError as e:
                 print(f"⚠️ Erro ao remover {caminho}: {e}")
                 nao_removidos.append(caminho)
+
+        if self._apagar_dados_ao_sair:
+            if self._em_andamento(self.thread_copia):  # ela grava as preferências ao terminar
+                self.thread_copia.wait(10000)
+            self._nao_salvar = True
+            self._timer_salvar.stop()
+            nao_removidos += apagar_dados_pessoais()
+            corretor.esquecer_pessoais()
 
         avisos = []
         if not encerrada:
@@ -1219,12 +1204,10 @@ class MainWindow(QWidget):
         except Exception as e:
             print(f"⚠️ Erro ao buscar info do usuário: {e!r}")  # tenta de novo quando a conexão voltar
 
-    TAMANHO_FOTO = 30
-
-    def _avatar(self, dados, iniciais):
+    def _avatar(self, dados, iniciais, tamanho):
         """Foto redonda; sem foto, um círculo amarelo com as iniciais (ou um boneco, antes de saber o nome)"""
         escala = self.devicePixelRatioF() or 1
-        lado = round(self.TAMANHO_FOTO * escala)
+        lado = round(tamanho * escala)
         resultado = QPixmap(lado, lado)
         resultado.fill(Qt.GlobalColor.transparent)
         foto = QPixmap()
@@ -1300,7 +1283,7 @@ class MainWindow(QWidget):
         # Linha única: Tipo / Modalidade / Ano
         LARGURA_ROTULO = 60  # mesma largura do rótulo "Buscar:" para alinhar os campos
         layout_linha = QHBoxLayout()
-        layout_linha.setSpacing(6)
+        layout_linha.setSpacing(4)
 
         self.combo_tipo = QComboBox()
         self.combo_tipo.addItems(["Todos", "Administrativo", "Estratégia", "Pedagógico", "Redação e Português"])
@@ -1313,6 +1296,11 @@ class MainWindow(QWidget):
         self.combo_ano = QComboBox()
         self.combo_ano.addItem("Todos")
         self.combo_ano.currentTextChanged.connect(self.aplicar_filtros)
+
+        deixar_encolher(self.combo_tipo, 80)
+        deixar_encolher(self.combo_modalidade, 84)
+        deixar_encolher(self.combo_ano, 84)
+        self.combo_tipo.view().setMinimumWidth(190)
 
         # Tipo tem os textos mais longos, então recebe mais espaço
         for rotulo, combo, peso in (("Tipo:", self.combo_tipo, 3),
@@ -1501,6 +1489,8 @@ class MainWindow(QWidget):
         self.combo_modelos = QComboBox()
         self.combo_modelos.setToolTip("Escolha um modelo para usar o texto e os anexos dele")
         self.combo_modelos.activated.connect(self.ao_escolher_modelo)  # só quando o usuário escolhe
+        deixar_encolher(self.combo_modelos, 100)
+        self.combo_modelos.view().setMinimumWidth(260)
         layout_modelos.addWidget(self.combo_modelos, 1)
 
         estilo_botao_modelo = "QPushButton { padding: 6px 12px; }"

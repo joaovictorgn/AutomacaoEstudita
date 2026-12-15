@@ -26,6 +26,7 @@ Formato: lista de disparos, do mais recente para o mais antigo:
 Num grupo, "aviso" (opcional) diz o que não deu certo além do envio, como "não foi fixada: ...".
 Num envio, "fixada": true marca a mensagem que foi fixada no grupo.
 """
+import copy
 import json
 import os
 from datetime import datetime, timedelta
@@ -70,6 +71,73 @@ def _atualizar_formato(disparo):
         ]
         g["apagado"] = False
     return disparo
+
+
+def validar(disparo):
+    """Confere um disparo vindo de fora do app (arquivo importado). Retorna uma cópia só com o que o
+    app usa, ou None se algo estiver errado: um dado inválido impediria de abrir o histórico."""
+    try:
+        d = _atualizar_formato(copy.deepcopy(disparo))
+        limpo = {
+            "id": _tipo(d["id"], str), "data": _data(d["data"]),
+            "cancelado": _tipo(d.get("cancelado", False), bool),
+            "mensagem": _tipo(d["mensagem"], str), "imagens": _numero(d["imagens"]),
+            "agendado_para": [_data(x) for x in _tipo(d["agendado_para"], list)],
+            "grupos": [_validar_grupo(g) for g in _tipo(d["grupos"], list)],
+            "observacoes": [_tipo(o, str) for o in _tipo(d.get("observacoes", []), list)],
+        }
+        if "anexos" in d:
+            limpo["anexos"] = [_tipo(a, str) for a in _tipo(d["anexos"], list)]
+        for opcao in ("fixar", "sem_previa"):
+            if opcao in d:
+                limpo[opcao] = _tipo(d[opcao], bool)
+        return limpo
+    except (KeyError, IndexError, TypeError, AttributeError, ValueError, ArithmeticError, RecursionError):
+        return None
+
+
+def _validar_grupo(g):
+    limpo = {
+        "grupo_id": _tipo(g["grupo_id"], int), "nome": _tipo(g["nome"], str), "aluno": _tipo(g.get("aluno", ""), str),
+        "enviados": _numero(g["enviados"]), "total": _numero(g["total"]), "erro": _tipo(g.get("erro", ""), str),
+        "envios": [_validar_envio(e) for e in _tipo(g["envios"], list)],
+        "apagado": _tipo(g.get("apagado", False), bool),
+    }
+    if "aviso" in g:
+        limpo["aviso"] = _tipo(g["aviso"], str)
+    return limpo
+
+
+def _validar_envio(e):
+    ids = [_tipo(i, int) for i in _tipo(e["ids"], list)]
+    if not ids or e["edicao"] not in ids:
+        raise ValueError("envio sem mensagens")
+    limpo = {"data": _data(e["data"]), "agendado": _tipo(e["agendado"], bool), "ids": ids, "edicao": e["edicao"]}
+    if "texto" in e:
+        limpo["texto"] = _tipo(e["texto"], str)
+    if "fixada" in e:
+        limpo["fixada"] = _tipo(e["fixada"], bool)
+    return limpo
+
+
+def _tipo(valor, tipo):
+    if type(valor) is not tipo:  # isinstance aceitaria True como número
+        raise TypeError(f"esperava {tipo.__name__}")
+    return valor
+
+
+def _numero(valor):
+    if not 0 <= _tipo(valor, int) <= 1_000_000:
+        raise ValueError("número fora do limite")
+    return valor
+
+
+def _data(texto):
+    """Data no formato do app, sem fuso (com fuso, não daria para comparar com as demais)"""
+    data = datetime.fromisoformat(_tipo(texto, str))
+    if data.tzinfo is not None or not 2000 <= data.year <= 2200:
+        raise ValueError("data inválida")
+    return texto
 
 
 def _salvar(disparos):

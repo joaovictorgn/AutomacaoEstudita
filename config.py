@@ -8,7 +8,7 @@ import shutil
 import sys
 
 # Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.4 = tag v3.4)
-VERSAO = "3.7"
+VERSAO = "3.8"
 REPOSITORIO = "joaovictorgn/AutomacaoEstudita"  # onde o app procura atualizações
 
 # True no app instalado (AutomacaoEstudita.exe); False quando roda pelo Python
@@ -131,6 +131,35 @@ def arquivos_de_acesso():
     if INSTALADO:  # as cópias que ficaram na pasta do Python da Store
         arquivos += [os.path.join(pasta, nome) for pasta in _pastas_python_store() for nome in _SESSAO]
     return arquivos
+
+
+# Arquivos com os textos, o histórico e as preferências de quem usa o app (não inclui o login)
+_DADOS = ("historico.json", "modelos.json", "preferencias.json", "dicionario.txt", "ultimo_disparo.json",
+          "erros.log", "instalacao.log")
+
+
+def apagar_dados_pessoais():
+    """Apaga deste computador os modelos, o histórico, o rascunho e as preferências, inclusive as
+    cópias deixadas por versões antigas. Retorna os caminhos que não puderam ser apagados."""
+    pastas = [DATA_DIR, _PASTA_DATA_ANTIGA] + (_pastas_python_store() if INSTALADO else [])
+    restaram = []
+    for pasta in pastas:
+        for nome in _DADOS:
+            for sufixo in ("", ".corrompido", ".antigo", ".tmp"):
+                caminho = os.path.join(pasta, nome + sufixo)
+                try:
+                    os.remove(caminho)
+                except FileNotFoundError:
+                    pass
+                except OSError as e:
+                    print(f"⚠️ Erro ao remover {caminho}: {e}")
+                    restaram.append(caminho)
+        anexos = os.path.join(pasta, "anexos_modelos")
+        shutil.rmtree(anexos, ignore_errors=True)
+        if os.path.exists(anexos):
+            restaram.append(anexos)
+    return restaram
+
 
 # Interface
 WINDOW_WIDTH = 720

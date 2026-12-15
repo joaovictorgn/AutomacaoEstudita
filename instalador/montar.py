@@ -1,7 +1,8 @@
 """
 Monta o app que não precisa do Python e o instalador.
 
-    pip install -r requirements.txt -r instalador/requirements.txt
+    pip install --no-deps --require-hashes --only-binary :all: -r instalador/travado.txt
+    pip install --no-deps --require-hashes --no-build-isolation -r instalador/travado-fonte.txt
     python instalador/montar.py
 
 Precisa do Inno Setup 6 (https://jrsoftware.org/isdl.php). Se ele não estiver na pasta padrão, informe

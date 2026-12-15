@@ -18,6 +18,7 @@ import re
 import shutil
 import uuid
 import zipfile
+import zlib
 from datetime import datetime, timedelta
 
 from config import VERSAO
@@ -28,6 +29,16 @@ _MODELOS = "modelos.json"
 _HISTORICO = "historico.json"
 _ANEXOS = "anexos_modelos/"
 _DICIONARIO = "dicionario.txt"
+
+
+# Limites da importação, bem acima do uso normal: um .zip pequeno pode conter dados que enchem o disco
+TEXTO_MAX = 200 * 1024 * 1024       # cada parte de texto (modelos, histórico, dicionário)
+ANEXO_MAX = 2000 * 1024 * 1024      # cada anexo (o limite do Telegram)
+COMPRESSAO_MAX = 200                # quantas vezes um anexo grande pode aumentar ao ser descompactado
+ANEXO_PEQUENO = 20 * 1024 * 1024    # até aqui, a compressão não importa
+MODELOS_MAX = 2000
+ANEXOS_POR_MODELO = 100
+ESPACO_LIVRE = 500 * 1024 * 1024    # o que precisa sobrar no disco
 
 
 class ArquivoInvalido(Exception):
@@ -111,12 +122,18 @@ def exportar(caminho, modelos):
     return len(modelos), len(disparos)
 
 
+def _ler_texto(z, nome):
+    if z.getinfo(nome).file_size > TEXTO_MAX:
+        raise ArquivoInvalido(f"A parte \"{nome}\" do arquivo é grande demais.")
+    return z.read(nome).decode("utf-8")
+
+
 def _ler_do_zip(z, nome):
     try:
-        return json.loads(z.read(nome).decode("utf-8"))
+        return json.loads(_ler_texto(z, nome))
     except KeyError:
         return None
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise ArquivoInvalido(f"A parte \"{nome}\" do arquivo está danificada.") from e
 
 
@@ -126,6 +143,35 @@ def _relativo_seguro(texto):
     if len(partes) != 3 or any(p in ("", ".", "..") or "\\" in p or ":" in p for p in partes):
         return None
     return partes
+
+
+def _conferir_anexos(z, recebidos):
+    """Recusa o arquivo, antes de gravar qualquer coisa, se os anexos não couberem ou forem suspeitos"""
+    if not isinstance(recebidos, list):
+        return
+    if len(recebidos) > MODELOS_MAX:
+        raise ArquivoInvalido("O arquivo tem modelos demais.")
+    total = 0
+    for m in recebidos:
+        anexos = m.get("anexos") if isinstance(m, dict) else None
+        if not isinstance(anexos, list):
+            continue
+        if len(anexos) > ANEXOS_POR_MODELO:
+            raise ArquivoInvalido("Um dos modelos do arquivo tem anexos demais.")
+        for relativo in anexos:
+            if not _relativo_seguro(relativo):
+                continue
+            try:
+                parte = z.getinfo(_ANEXOS + relativo)
+            except KeyError:
+                continue
+            if parte.file_size > ANEXO_MAX or (
+                    parte.file_size > ANEXO_PEQUENO
+                    and parte.file_size > COMPRESSAO_MAX * max(parte.compress_size, 1)):
+                raise ArquivoInvalido("Um dos anexos do arquivo tem um tamanho suspeito. Nada foi importado.")
+            total += parte.file_size  # conta de novo se dois modelos usarem o mesmo: cada um grava a sua cópia
+    if total and total + ESPACO_LIVRE > shutil.disk_usage(preferencias.PASTA_DATA).free:
+        raise ArquivoInvalido("Não há espaço no disco para os anexos deste arquivo. Nada foi importado.")
 
 
 def _nome_livre(nome, usados):
@@ -181,32 +227,34 @@ def _importar_modelos(z, recebidos, modelos, pastas_novas):
 
 
 def _importar_historico(recebidos):
-    """Junta os disparos do arquivo aos atuais, sem repetir. Retorna (lista nova, quantos entraram)."""
+    """Junta os disparos do arquivo aos atuais, sem repetir.
+    Retorna (lista nova, quantos entraram, quantos estavam com dados inválidos)."""
     atuais = historico.carregar()
     conhecidos = {d.get("id") for d in atuais}
     novos = []
-    for d in recebidos if isinstance(recebidos, list) else []:
-        try:
-            if d["id"] in conhecidos or not isinstance(d["data"], str):
-                continue
-            # sem estas informações o disparo não pode ser mostrado
-            if not (isinstance(d["mensagem"], str) and isinstance(d["agendado_para"], list)
-                    and isinstance(d["imagens"], int) and isinstance(d["grupos"], list)):
-                continue
-            for g in d["grupos"]:
-                g["grupo_id"], g["nome"], g["enviados"] + g["total"]
-            d = historico._atualizar_formato(d)
-        except (KeyError, TypeError, AttributeError, ValueError, ZeroDivisionError):
-            continue
-        conhecidos.add(d["id"])
-        novos.append(d)
+    invalidos = 0
+    for recebido in recebidos if isinstance(recebidos, list) else []:
+        d = historico.validar(recebido)
+        if d is None:
+            invalidos += 1
+        elif d["id"] not in conhecidos:
+            conhecidos.add(d["id"])
+            novos.append(d)
     juntos = sorted(atuais + novos, key=lambda d: d["data"], reverse=True)
-    return juntos, len(novos)
+    return juntos, len(novos), invalidos
 
 
 def importar(caminho, modelos):
     """Soma ao app os modelos e o histórico do .zip. "modelos" é a lista em uso.
     Retorna (lista de modelos atualizada, resumo em texto)."""
+    try:
+        return _importar(caminho, modelos)
+    except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError, RuntimeError) as e:
+        # danificado, com senha ou num formato que o app não usa
+        raise ArquivoInvalido("O arquivo está danificado ou não foi feito pelo app.") from e
+
+
+def _importar(caminho, modelos):
     try:
         z = zipfile.ZipFile(caminho)
     except (zipfile.BadZipFile, OSError) as e:
@@ -219,10 +267,13 @@ def importar(caminho, modelos):
         recebidos_modelos = _ler_do_zip(z, _MODELOS)
         recebidos_historico = _ler_do_zip(z, _HISTORICO)
         try:
-            palavras = z.read(_DICIONARIO).decode("utf-8").split()
+            palavras = _ler_texto(z, _DICIONARIO).split()
         except KeyError:
             palavras = []
-        disparos, n_disparos = _importar_historico(recebidos_historico)
+        except ValueError as e:
+            raise ArquivoInvalido(f"A parte \"{_DICIONARIO}\" do arquivo está danificada.") from e
+        _conferir_anexos(z, recebidos_modelos)
+        disparos, n_disparos, invalidos = _importar_historico(recebidos_historico)
         if n_disparos:  # se os modelos falharem depois, eles voltam a ser como eram
             historico._salvar(disparos)
         try:
@@ -243,6 +294,8 @@ def importar(caminho, modelos):
         linhas.append(f"Palavras adicionadas ao corretor ortográfico: {len(novas_palavras)}")
     if faltando:
         linhas.append(f"{faltando} anexo(s) de modelos não estavam no arquivo e ficaram de fora.")
-    if not n_modelos and not n_disparos and not novas_palavras:
+    if invalidos:
+        linhas.append(f"{invalidos} disparo(s) do arquivo tinham dados inválidos e ficaram de fora.")
+    if not invalidos and not n_modelos and not n_disparos and not novas_palavras:
         linhas.append("Tudo o que havia no arquivo já estava neste computador.")
     return novos_modelos, "\n".join(linhas)

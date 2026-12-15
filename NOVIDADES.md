@@ -1,4 +1,7 @@
-- "Quem respondeu" no Histórico: mostra, em cada grupo, quem escreveu depois da mensagem, com os grupos sem resposta primeiro.
-- Lembrete: em "Quem visualizou" e "Quem respondeu", um botão marca só os grupos em que ninguém viu (ou ninguém respondeu) e deixa um texto de lembrete pronto para você conferir e enviar.
-- A confirmação do envio avisa as palavras com possível erro de digitação.
-- A foto de perfil da conta aparece ao lado do nome, na barra de cima.
+- A barra de cima agora pode ir para a lateral: use o botão ao lado da foto. Os botões ganharam ícones novos. Na lateral, a setinha recolhe a barra e deixa só os ícones. O app lembra a sua escolha.
+- Segurança: ao importar dados, o app confere o arquivo inteiro e recusa o que estiver danificado, inválido ou grande demais.
+- Ao sair da conta, dá para apagar também os modelos, o histórico e o rascunho deste computador.
+- Ao desinstalar, o app avisa se sua conta do Telegram ainda estiver conectada.
+- Atualização automática: o instalador é conferido de novo na hora de abrir.
+- O API Hash fica oculto na tela de login, e a senha não fica guardada depois de entrar.
+- Corrigido: um quadro vazio cobria os detalhes do disparo no Histórico.

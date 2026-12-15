@@ -114,6 +114,12 @@ class Corretor:
         except OSError as e:
             registrar_erro("Não foi possível guardar a palavra no dicionário", e)
 
+    def esquecer_pessoais(self):
+        """Deixa de aceitar as palavras acrescentadas (o arquivo é apagado por quem chama)"""
+        with self._trava:
+            self._pessoais.clear()
+            self._cache.clear()
+
     def palavra_em(self, texto, posicao):
         """(início, palavra) da palavra que contém a posição, ou None"""
         for m in _PALAVRA.finditer(texto):

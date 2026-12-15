@@ -95,6 +95,13 @@ end;
 function InitializeUninstall(): Boolean;
 begin
   Result := AppFechado();
+  { Só o botão Sair do app encerra a sessão no Telegram: apagar os arquivos não a encerra }
+  if Result and FileExists(ExpandConstant('{userappdata}\AutomacaoEstudita\session.session')) then
+    Result := SuppressibleMsgBox('Sua conta do Telegram ainda está conectada neste computador, e desinstalar ' +
+      'não encerra essa conexão.' + #13#10 + #13#10 +
+      'Se não for usar mais o app aqui, escolha Não, abra o app e clique em Sair. Depois, desinstale.' + #13#10 + #13#10 +
+      'Desinstalar mesmo assim?',
+      mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDYES) = IDYES;
 end;
 
 procedure CurUninstallStepChanged(Etapa: TUninstallStep);
@@ -107,7 +114,8 @@ begin
   if not DirExists(Pasta) then
     Exit;
   if SuppressibleMsgBox('Apagar também o login, os modelos e o histórico deste computador?' + #13#10 + #13#10 +
-      'Escolha Não se for instalar o app de novo. Apagar não pode ser desfeito.',
+      'Escolha Não se for instalar o app de novo. Apagar não pode ser desfeito.' + #13#10 + #13#10 +
+      'Se você não clicou em Sair no app, encerre a sessão também no Telegram, em Configurações > Dispositivos.',
       mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
     if not DelTree(Pasta, True, True, True) then
       MsgBox('Alguns arquivos não puderam ser apagados. A pasta é:' + #13#10 + Pasta, mbError, MB_OK);

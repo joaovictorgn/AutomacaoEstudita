@@ -117,6 +117,8 @@ class LoginWindow(QWidget):
         
         self.input_api_hash = QLineEdit()
         self.input_api_hash.setPlaceholderText("Seu API Hash")
+        # Visível só enquanto é digitado ou colado
+        self.input_api_hash.setEchoMode(QLineEdit.EchoMode.PasswordEchoOnEdit)
         self.input_api_hash.setFixedHeight(40)
         
         self.label_telefone = QLabel("Telefone:")
@@ -759,6 +761,11 @@ class LoginWindow(QWidget):
         anim_out.start()
         print("Animação de saída iniciada")
         
+    def limpar_campos(self):
+        """Depois do login, a senha, o código e o API Hash não ficam guardados na tela"""
+        for campo in (self.input_senha, self.input_codigo, self.input_api_hash):
+            campo.setText("")  # ao contrário de clear(), também apaga o que Ctrl+Z traria de volta
+
     def obter_cliente(self):
         """Retorna cliente"""
         if not self.telegram_client.api_id or not self.telegram_client.api_hash:

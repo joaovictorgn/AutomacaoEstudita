@@ -121,6 +121,7 @@ class AppController:
         # 3. Fechar a de login
         if self.janela_login:
             self.janela_login.close()
+            self.janela_login.limpar_campos()
             # Opcional: remover referência para liberar memória
             # self.janela_login = None 
 
