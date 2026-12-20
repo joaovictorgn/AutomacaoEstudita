@@ -8,7 +8,7 @@ import shutil
 import sys
 
 # Versão do app. Ao publicar uma nova, a tag no GitHub precisa ser igual (VERSAO 3.4 = tag v3.4)
-VERSAO = "4.0"
+VERSAO = "4.0.1"
 REPOSITORIO = "joaovictorgn/AutomacaoEstudita"  # onde o app procura atualizações
 
 # True no app instalado (AutomacaoEstudita.exe); False quando roda pelo Python

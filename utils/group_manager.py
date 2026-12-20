@@ -34,6 +34,11 @@ class GroupManager:
         return ""
     
     @staticmethod
+    def eh_administrativo(nome_grupo):
+        """Grupo administrativo: tem "Administrativo" ou a palavra "Adm" no nome."""
+        return bool(re.search(r"administrativo|\badm\b", nome_grupo or "", re.IGNORECASE))
+
+    @staticmethod
     def identificar_tipo_grupo(nome_grupo):
         """
         Identifica se grupo é Administrativo ou Pedagógico
@@ -46,7 +51,7 @@ class GroupManager:
         """
         nome_lower = nome_grupo.lower()
         
-        if "administrativo" in nome_lower:
+        if GroupManager.eh_administrativo(nome_grupo):
             return "Administrativo"
         elif "pedagógico" in nome_lower or "pedagogico" in nome_lower:
             return "Pedagógico"

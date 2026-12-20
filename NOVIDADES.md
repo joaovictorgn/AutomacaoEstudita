@@ -1,3 +1,7 @@
+- Os grupos com "Adm" no nome agora também são reconhecidos como administrativos, além dos que têm "Administrativo".
+
+Novidades da 4.0, para quem ainda não atualizou:
+
 - Nova tela **Equipe**: cadastre quem trabalha na escola, com uma tag e o @ de cada pessoa. A equipe atual já vem cadastrada.
 - Escreva a tag na mensagem, como {maria}, e o app a troca pelo @ ao enviar. O botão **@**, ao lado da formatação, mostra as tags.
 - A confirmação do envio avisa quando uma tag não corresponde a ninguém da equipe.

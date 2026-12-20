@@ -161,12 +161,12 @@ class CarregarGruposThread(QThread):
         print(f"Grupos que ainda participa: {len(grupos_ativos)} (ignorados: {len(grupos) - len(grupos_ativos)})")
         grupos = grupos_ativos
 
-        # FILTRO FIXO: Apenas grupos com "Administrativo", "Estratégia" ou "Pedagógico" no nome
+        # FILTRO FIXO: Apenas grupos com "Administrativo" (ou "Adm"), "Estratégia" ou "Pedagógico" no nome
         grupos_filtrados = []
         for grupo in grupos:
             nome = grupo.name or ""
             # Verificar se contém as palavras-chave (case-insensitive)
-            if ("administrativo" in nome.lower()
+            if (GroupManager.eh_administrativo(nome)
                 or "pedagógico" in nome.lower()
                 or "pedagogico" in nome.lower()
                 or "estrategia" in nome.lower()
