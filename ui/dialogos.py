@@ -885,7 +885,10 @@ class EquipeDialog(QDialog):
         for p in self.pessoas:
             self._acrescentar(f"{{{p['tag']}}}", f"@{p['usuario']}")
         layout.addWidget(self.tabela, 1)
-        dica_editar = QLabel("Para mudar uma tag ou um @, clique duas vezes nele.")
+        dica_editar = QLabel(
+            "Para mudar uma tag ou um @, clique duas vezes nele. A lista da escola é atualizada sozinha quando o "
+            "app abre; o que você mudar aqui vale só neste computador.")
+        dica_editar.setWordWrap(True)
         dica_editar.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
         layout.addWidget(dica_editar)
 

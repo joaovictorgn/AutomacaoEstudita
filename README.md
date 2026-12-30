@@ -22,6 +22,10 @@ O instalador não tem assinatura digital, então o Windows pode mostrar "O Windo
 
 Login, sessão, modelos (com uma cópia dos anexos), histórico e as palavras acrescentadas ao corretor ficam em `%APPDATA%\AutomacaoEstudita`, fora da pasta do programa. Com o Python da Microsoft Store, o Windows desvia essa pasta para `%LOCALAPPDATA%\Packages\PythonSoftwareFoundation.Python.3.13_qbz5n2kfra8p0\LocalCache\Roaming\AutomacaoEstudita`; na primeira abertura, o app instalado copia os dados de lá. Erros inesperados são gravados em `erros.log`, na mesma pasta.
 
+## Mudar a equipe da escola
+
+Edite o [`equipe.json`](equipe.json) na branch `main`: cada pessoa tem uma `tag` (sem chaves) e um `usuario` (sem @). Não é preciso publicar uma versão. A partir da 4.0.2, o app busca esse arquivo a cada abertura e aplica o que mudou, sem mexer no que cada um alterou na tela **Equipe** do próprio computador. Se houver uma tag ou um @ inválido ou repetido, a lista inteira é ignorada até ser corrigida, e o motivo vai para o `erros.log`. O GitHub pode levar alguns minutos para entregar a versão nova do arquivo.
+
 ## Publicar uma versão
 
 1. Mude `VERSAO` em `config.py` (ex.: `3.4`).

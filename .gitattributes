@@ -9,3 +9,4 @@ instalador/ export-ignore
 .gitignore export-ignore
 README.md export-ignore
 NOVIDADES.md export-ignore
+equipe.json export-ignore

@@ -612,6 +612,7 @@ class MainWindow(QWidget):
     _info_usuario = pyqtSignal(str)    # texto vindo da thread do Telegram
     _foto_usuario = pyqtSignal(bytes, str)  # foto de perfil (vazia se não houver) e iniciais do nome
     _atualizacao = pyqtSignal(dict)    # versão nova encontrada (vem de outra thread)
+    _equipe_github = pyqtSignal(list)  # lista da equipe publicada no GitHub (vem de outra thread)
     _conexao = pyqtSignal(str)         # estado novo da conexão (vem da thread do Telegram)
     _sessao_encerrada = pyqtSignal()   # a conta foi desconectada deste app pelo Telegram
 
@@ -704,6 +705,9 @@ class MainWindow(QWidget):
         # Procurar versão nova no GitHub (assim que houver internet; ver ao_mudar_conexao)
         self._atualizacao.connect(self.ao_encontrar_atualizacao)
         self._atualizacao_verificada = False
+        self._equipe_github.connect(self.ao_receber_equipe)
+        self._equipe_aberta = False      # a tela Equipe está aberta
+        self._equipe_pendente = None     # lista que chegou com a tela aberta
 
         # Acompanhar a conexão enquanto o app estiver aberto
         self._conexao.connect(self.ao_mudar_conexao)
@@ -866,6 +870,7 @@ class MainWindow(QWidget):
             if not self._atualizacao_verificada:
                 self._atualizacao_verificada = True
                 atualizacao.verificar_em_segundo_plano(self._atualizacao.emit)
+                equipe.buscar_em_segundo_plano(self._equipe_github.emit)
 
     @staticmethod
     def _em_andamento(*threads):
@@ -3458,17 +3463,42 @@ Resumo:
         """Quem trabalha na escola: as tags que marcam cada pessoa na mensagem"""
         from ui.dialogos import EquipeDialog
         dialogo = EquipeDialog(self, self.equipe)
-        if dialogo.exec() != QDialog.DialogCode.Accepted or dialogo.pessoas == self.equipe:
-            return
+        self._equipe_aberta = True
+        aceito = dialogo.exec() == QDialog.DialogCode.Accepted
+        self._equipe_aberta = False
+        if aceito and dialogo.pessoas != self.equipe:
+            self._salvar_equipe(dialogo.pessoas)
+        if self._equipe_pendente is not None:
+            nova, self._equipe_pendente = self._equipe_pendente, None
+            self.ao_receber_equipe(nova)
+
+    def _salvar_equipe(self, pessoas):
         try:
-            equipe.salvar(dialogo.pessoas)
+            equipe.salvar(pessoas)
         except OSError as e:
             registrar_erro("Não foi possível salvar a equipe", e)
             QMessageBox.warning(self, "Equipe da escola", f"Não foi possível salvar a lista:\n{e}")
             return
-        self.equipe = dialogo.pessoas
+        self.equipe = pessoas
         self.atualizar_contador()  # e o preview
         self.adicionar_log(f"👥 Equipe da escola atualizada: {len(self.equipe)} pessoa(s)")
+
+    def ao_receber_equipe(self, nova):
+        """Aplica a lista da equipe publicada no GitHub, buscada a cada abertura do app"""
+        if not self.isEnabled():  # saindo da conta: os dados podem estar sendo apagados
+            return
+        if self._equipe_aberta:  # salvar a tela gravaria a lista antiga por cima
+            self._equipe_pendente = nova
+            return
+        try:
+            pessoas = equipe.aplicar(nova)
+        except OSError as e:
+            registrar_erro("Não foi possível atualizar a equipe pelo GitHub", e)
+            return
+        if pessoas != self.equipe:
+            self.equipe = pessoas
+            self.atualizar_contador()  # e o preview
+            self.adicionar_log(f"👥 Equipe da escola atualizada pelo GitHub: {len(pessoas)} pessoa(s)")
 
     def abrir_agendamentos(self):
         from ui.dialogos import AgendamentosDialog
