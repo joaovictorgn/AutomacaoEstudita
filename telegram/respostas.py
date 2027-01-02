@@ -27,7 +27,7 @@ class Disparos:
                     self._ids.setdefault(g["grupo_id"], set()).update(envio["ids"])
                     # As agendadas mudam de id ao serem enviadas: só o texto as identifica
                     texto, _ = markdown.parse(GroupManager.personalizar_mensagem_grupo(
-                        envio.get("texto", d["mensagem"]), g["aluno"]))
+                        envio.get("texto", d["mensagem"]), g["aluno"], datetime.fromisoformat(envio["data"])))
                     if texto.strip():
                         self._textos.setdefault(g["grupo_id"], set()).add(_comparavel(texto))
 

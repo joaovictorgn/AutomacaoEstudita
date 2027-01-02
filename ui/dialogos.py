@@ -466,7 +466,7 @@ class VisualizacoesDialog(QDialog):
         async def acao(client, entity, grupo):
             envio = grupo["ultimo"]
             texto = GroupManager.personalizar_mensagem_grupo(
-                envio.get("texto", disparo["mensagem"]), grupo["aluno"])
+                envio.get("texto", disparo["mensagem"]), grupo["aluno"], datetime.fromisoformat(envio["data"]))
             consulta = mensagens.quem_viu if modo == self.VIRAM else mensagens.quem_respondeu
             self.leituras[grupo["grupo_id"]] = await consulta(
                 client, entity, envio, texto, lambda pessoa: equipe.eh_da_equipe(pessoa, pessoas))

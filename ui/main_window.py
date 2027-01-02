@@ -29,7 +29,7 @@ from ui import corretor as corretor_ui
 from ui.barra import BarraNavegacao
 from ui.textos import QLabel, QMessageBox
 from ui.tarefas import PorGrupoThread, TarefaThread
-from utils.group_manager import GroupManager
+from utils.group_manager import GroupManager, REGEX_SAUDACAO, saudacao
 from utils.icone import icone_app, identificar_janela
 from utils import atualizacao, backup, equipe, erros, historico, preferencias
 from utils import telefone as fone
@@ -81,6 +81,19 @@ def telegram_para_html(texto):
 
     texto = texto.replace("\n", "<br>")
     return re.sub(r"(\d+)", lambda m: protegidos[int(m.group(1))], texto)
+
+
+class AreaDeEnvio(QWidget):
+    """A área com as colunas de grupos e de mensagem. Avisa quando a largura muda."""
+
+    def __init__(self, ao_mudar_largura):
+        super().__init__()
+        self._ao_mudar_largura = ao_mudar_largura
+
+    def resizeEvent(self, evento):
+        super().resizeEvent(evento)
+        if evento.size().width() != evento.oldSize().width():
+            self._ao_mudar_largura(evento.size().width())
 
 
 def deixar_encolher(combo, minimo):
@@ -355,11 +368,13 @@ class DisparoGruposThread(QThread):
 
         self.finalizado.emit()
 
-    async def _enviar_um(self, client, entity, mensagem, data_agendada):
-        """Envia (ou agenda) uma mensagem com todos os anexos e retorna o envio, no formato do
+    async def _enviar_um(self, client, entity, nome_aluno, data_agendada):
+        """Envia (ou agenda) a mensagem do aluno com todos os anexos e retorna o envio, no formato do
         histórico. Se parar no meio dos anexos, apaga o que já tinha saído: o grupo recebe tudo
         ou nada, e o reenvio não repete arquivos."""
+        await self._esperar_rede()  # antes de ver a hora: a {saudacao} é a de quando a mensagem sai
         data = data_agendada.astimezone().replace(tzinfo=None) if data_agendada else datetime.now()
+        mensagem = GroupManager.personalizar_mensagem_grupo(self.mensagem_template, nome_aluno, data)
         envio = {"data": data.isoformat(timespec="seconds"), "agendado": data_agendada is not None,
                  "ids": [], "edicao": None}
         try:
@@ -395,11 +410,14 @@ class DisparoGruposThread(QThread):
     async def _apagar(client, entity, ids):
         await client.delete_messages(entity, ids, revoke=True)
 
+    async def _esperar_rede(self):
+        while conexao.sem_rede(self.telegram_client_manager) and not self.cancelado:
+            await asyncio.sleep(0.5)
+
     async def _enviar_acompanhado(self, client, entity, mensagem, indice, data_agendada):
         """Envia uma parte. Se a internet cair, espera ela voltar (ou o usuário cancelar)."""
         manager = self.telegram_client_manager
-        while conexao.sem_rede(manager) and not self.cancelado:
-            await asyncio.sleep(0.5)
+        await self._esperar_rede()
         if self.cancelado:
             raise EnvioCancelado()
         if data_agendada and data_agendada <= datetime.now(timezone.utc):
@@ -498,7 +516,6 @@ class DisparoGruposThread(QThread):
             por_grupo = len(datas)
 
             nome_aluno = grupo.get('nome_aluno', '')
-            mensagem = GroupManager.personalizar_mensagem_grupo(self.mensagem_template, nome_aluno)
 
             erro = None
             duvida = False  # cancelado sem internet, sem saber se a última mensagem chegou
@@ -513,7 +530,7 @@ class DisparoGruposThread(QThread):
                     break
 
                 try:
-                    envio = await self._enviar_um(client, grupo['entity'], mensagem, data)
+                    envio = await self._enviar_um(client, grupo['entity'], nome_aluno, data)
                     if envio["ids"]:
                         envios.append(envio)
                         if self.fixar:
@@ -1248,7 +1265,7 @@ class MainWindow(QWidget):
 
     def criar_tab_grupos(self):
         """Cria tab de disparo em grupos"""
-        widget = QWidget()
+        widget = AreaDeEnvio(self._ajustar_a_largura)
         layout = QHBoxLayout(widget)
 
         # Coluna Esquerda: Filtros e Lista de Grupos
@@ -1275,6 +1292,21 @@ class MainWindow(QWidget):
         layout.addWidget(scroll_direita, 3)
 
         return widget
+
+    # Abaixo destas larguras (em pixels), as duas colunas não cabem como estão. Acontece com a barra na lateral
+    # em telas de 1366 (a primeira) e de 1280 (a segunda)
+    LARGURA_COMPACTA = 1180
+    LARGURA_EMPILHADA = 1085
+
+    def _ajustar_a_largura(self, largura):
+        """Em janelas estreitas, encurta o "Recarregar" e, se ainda faltar espaço, os botões de modelo, e põe o preview em cima do
+        agendamento em vez de ao lado. Sem isso, a coluna da mensagem ficaria cortada à direita."""
+        self.botao_recarregar.setText("🔄" if largura < self.LARGURA_COMPACTA else "🔄 Recarregar")
+        empilhar = largura < self.LARGURA_EMPILHADA
+        self._linha_inferior.setDirection(
+            QBoxLayout.Direction.TopToBottom if empilhar else QBoxLayout.Direction.LeftToRight)
+        self.botao_salvar_modelo.setText("💾 Salvar" if empilhar else "💾 Salvar como modelo")
+        self.botao_excluir_modelo.setText("🗑 Excluir" if empilhar else "🗑 Excluir modelo")
 
     def criar_coluna_grupos(self):
         """Cria coluna com filtros e lista de grupos"""
@@ -1323,7 +1355,7 @@ class MainWindow(QWidget):
             layout_linha.addWidget(label)
             layout_linha.addWidget(combo, peso)
             if combo is not self.combo_ano:
-                layout_linha.addSpacing(8)
+                layout_linha.addSpacing(4)
 
         layout_filtros.addLayout(layout_linha)
 
@@ -1346,6 +1378,7 @@ class MainWindow(QWidget):
         layout_botoes_selecao = QHBoxLayout()
 
         self.botao_recarregar = QPushButton("🔄 Recarregar")
+        self.botao_recarregar.setToolTip("Recarregar a lista de grupos")
         self.botao_recarregar.clicked.connect(self.carregar_grupos_inicial)
         layout_botoes_selecao.addWidget(self.botao_recarregar)
 
@@ -1448,6 +1481,8 @@ class MainWindow(QWidget):
                            lambda tag=p["tag"]: self._inserir_tag(tag))
         if self.equipe:
             menu.addSeparator()
+        menu.addAction("{saudacao}   Bom dia, boa tarde ou boa noite", lambda: self._inserir_tag("saudacao"))
+        menu.addSeparator()
         menu.addAction("Gerenciar a equipe...", self.abrir_equipe)
         menu.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
         menu.popup(self.botao_marcar.mapToGlobal(self.botao_marcar.rect().bottomLeft()))
@@ -1469,7 +1504,9 @@ class MainWindow(QWidget):
         layout_titulo.addWidget(titulo)
 
         # Dica sobre personalização: caixa do tamanho do texto (sem esticar)
-        dica = QLabel("💡 Use {nome} ou {aluno} para personalizar com o nome do aluno")
+        dica = QLabel("💡 Use {nome} para o aluno e {saudacao} para bom dia/tarde/noite")
+        dica.setToolTip("{nome} vira o nome do aluno.\n{saudacao} vira bom dia, boa tarde ou boa noite, "
+                        "conforme a hora em que a mensagem chega.")
         dica.setStyleSheet(f"""
             background-color: {estilo.AMARELO_SUAVE};
             color: {estilo.AMARELO_FORTE};
@@ -1501,7 +1538,7 @@ class MainWindow(QWidget):
             layout_formatacao.addWidget(botao)
 
         self.botao_marcar = QPushButton("@")
-        self.botao_marcar.setToolTip("Marcar alguém da equipe da escola")
+        self.botao_marcar.setToolTip("Marcar alguém da equipe da escola ou pôr a saudação do horário")
         self.botao_marcar.setFixedSize(34, 34)
         self.botao_marcar.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.botao_marcar.setStyleSheet(
@@ -1530,7 +1567,7 @@ class MainWindow(QWidget):
         self.combo_modelos.view().setMinimumWidth(260)
         layout_modelos.addWidget(self.combo_modelos, 1)
 
-        estilo_botao_modelo = "QPushButton { padding: 6px 12px; }"
+        estilo_botao_modelo = "QPushButton { padding: 6px 8px; }"
 
         self.botao_salvar_modelo = QPushButton("💾 Salvar como modelo")
         self.botao_salvar_modelo.setToolTip("Guarda o texto atual da mensagem e os arquivos anexados como um modelo")
@@ -1619,7 +1656,7 @@ class MainWindow(QWidget):
         layout.addSpacing(10)
 
         # === LINHA DE DUAS COLUNAS: Preview | Agendamento + Botões ===
-        linha_inferior = QHBoxLayout()
+        linha_inferior = self._linha_inferior = QHBoxLayout()  # empilhada em janelas estreitas
         linha_inferior.setSpacing(12)
 
         # ---------- COLUNA 1: Preview ----------
@@ -1652,13 +1689,17 @@ class MainWindow(QWidget):
         self._timer_preview.setSingleShot(True)
         self._timer_preview.setInterval(150)
         self._timer_preview.timeout.connect(self.atualizar_preview)
-        self.atualizar_preview()
+        self._timer_saudacao = QTimer(self)  # a {saudacao} do preview muda com a hora
+        self._timer_saudacao.timeout.connect(self._timer_preview.start)
+        self._timer_saudacao.start(60_000)
+        self._timer_preview.start()  # com a tela pronta: o preview depende do agendamento
 
         self.botao_enviar_teste = QPushButton("🧪 Enviar teste para mim")
         self.botao_enviar_teste.setToolTip(
             "Envia a mensagem (com anexos e formatação) para as suas Mensagens Salvas no Telegram, "
             "como ela chegaria no grupo"
         )
+        self.botao_enviar_teste.setStyleSheet("QPushButton { padding: 10px 8px; }")
         self.botao_enviar_teste.clicked.connect(self.enviar_teste)
         layout_preview.addWidget(self.botao_enviar_teste)
 
@@ -1750,6 +1791,7 @@ class MainWindow(QWidget):
         self.spin_dias.valueChanged.connect(self.atualizar_resumo_repeticao)
         self.date_ate.dateChanged.connect(self.atualizar_resumo_repeticao)
         self.datetime_edit.dateTimeChanged.connect(self.atualizar_resumo_repeticao)
+        self.datetime_edit.dateTimeChanged.connect(lambda _: self._timer_preview.start())
 
         # Nota informativa
         label_nota = QLabel("💡 O Telegram enviará no horário mesmo com o app fechado.")
@@ -1780,6 +1822,7 @@ class MainWindow(QWidget):
         coluna_direita.addWidget(grupo_opcoes)
         # Mensagem agendada só existe no grupo na hora do envio: não dá para fixá-la antes
         self.radio_agendado.toggled.connect(self._ajustar_opcao_fixar)
+        self.radio_agendado.toggled.connect(lambda _: self._timer_preview.start())
 
         # Botões de controle, um embaixo do outro
         self.botao_iniciar = QPushButton("▶ Enviar mensagem")
@@ -1977,7 +2020,8 @@ class MainWindow(QWidget):
 
         nomes = [g.get('nome_aluno', '') for g in self.obter_grupos_selecionados()]
         texto = GroupManager.personalizar_mensagem_grupo(
-            self.texto_com_equipe(), max(nomes, key=len, default="Nome"))
+            self.texto_com_equipe(), max(nomes, key=len, default="Nome"),
+            datetime(2000, 1, 1, 12))  # "boa tarde": a saudação mais longa, já que a hora pode mudar
         texto, _ = markdown.parse(texto)
         # O Telegram conta em unidades UTF-16 (a maioria dos emojis vale 2)
         return (len(texto.encode("utf-16-le")) // 2,
@@ -2413,6 +2457,12 @@ class MainWindow(QWidget):
             )
             self.label_resumo.setStyleSheet(f"font-weight: bold; color: {estilo.SUCESSO_TEXTO};")
 
+    def _hora_de_chegada(self):
+        """Quando a mensagem da tela chegaria: no horário agendado ou agora"""
+        if self.radio_agendado.isChecked():
+            return self.datetime_edit.dateTime().toPyDateTime()
+        return datetime.now()
+
     def atualizar_preview(self):
         """Mostra a mensagem como ela chega no primeiro grupo selecionado"""
         template = self.texto_com_equipe()
@@ -2432,7 +2482,8 @@ class MainWindow(QWidget):
                 partes.append(f"🖼 {len(fotos)} foto(s)")
             arquivos = [f"📄 {html.escape(os.path.basename(a))}" for a in self.anexos if a not in fotos]
         if template:
-            partes.append(telegram_para_html(GroupManager.personalizar_mensagem_grupo(template, nome_aluno)))
+            partes.append(telegram_para_html(GroupManager.personalizar_mensagem_grupo(
+                template, nome_aluno, self._hora_de_chegada())))
         # O texto acompanha as fotos e os arquivos vêm em seguida; sem fotos, fica embaixo dos arquivos
         partes = partes + arquivos if fotos else arquivos + partes
         self.label_preview.setText("<br>".join(partes) or "<i>Digite a mensagem para ver o preview</i>")
@@ -2687,7 +2738,6 @@ class MainWindow(QWidget):
         data_fmt = None
 
         if self.radio_agendado.isChecked():
-            from datetime import datetime, timezone
             import time as _time
 
             datas_locais, erro_datas = self.calcular_datas_agendamento()
@@ -2761,6 +2811,9 @@ class MainWindow(QWidget):
                            else f"em {len(sem_permissao)} grupo(s)")
                 cabecalho += (f"⚠️ Sua conta não tem permissão para fixar {quantos}. A mensagem será "
                               f"enviada, mas não fixada:\n{nomes}\n")
+        if REGEX_SAUDACAO.search(mensagem):
+            cabecalho += (f"👋 Saudação: {saudacao(datas_locais[0] if schedule_dates else datetime.now())}"
+                          + ("" if schedule_dates else " (acompanha a hora em que cada mensagem sai)") + "\n")
         desconhecidas = equipe.tags_desconhecidas(mensagem)
         if desconhecidas:
             cabecalho += (f"⚠️ {', '.join(desconhecidas[:6])} não corresponde a ninguém da equipe e vai aparecer "
@@ -3090,7 +3143,7 @@ Resumo:
         # se o grupo não tem nome de aluno, a mensagem sai com ele vazio (só sem grupo usa "Nome")
         selecionados = self.obter_grupos_selecionados()
         nome_aluno = selecionados[0].get('nome_aluno', '') if selecionados else "Nome"
-        mensagem = GroupManager.personalizar_mensagem_grupo(mensagem_template, nome_aluno)
+        mensagem = GroupManager.personalizar_mensagem_grupo(mensagem_template, nome_aluno, self._hora_de_chegada())
 
         self.botao_enviar_teste.setEnabled(False)
         self.botao_enviar_teste.setText("⏳ Enviando teste...")
@@ -3247,8 +3300,9 @@ Resumo:
 
     @staticmethod
     def _texto_enviado(disparo, grupo, envio):
-        """Texto que o grupo recebeu nesse envio, já com o nome do aluno"""
-        return GroupManager.personalizar_mensagem_grupo(envio.get("texto", disparo["mensagem"]), grupo["aluno"])
+        """Texto que o grupo recebeu nesse envio, já com o nome do aluno e a saudação do horário"""
+        return GroupManager.personalizar_mensagem_grupo(
+            envio.get("texto", disparo["mensagem"]), grupo["aluno"], datetime.fromisoformat(envio["data"]))
 
     def editar_disparo(self, disparo):
         """Pede o novo texto e o aplica às mensagens do disparo (enviadas ou agendadas)"""
@@ -3265,7 +3319,7 @@ Resumo:
             f"{len(grupos)} grupo(s), {len(envios)} envio(s)"
             + (f", sendo {len(pendentes)} ainda agendado(s)" if pendentes else "") + ".\n"
             f"O novo texto substitui {'o texto que acompanha os anexos' if com_anexos else 'o atual'}. "
-            "{nome} e as tags da equipe continuam valendo, e a formatação (**negrito**, __itálico__) também."
+            "{nome}, {saudacao} e as tags da equipe continuam valendo, e a formatação (**negrito**, __itálico__) também."
         )
         aviso.setWordWrap(True)
         layout.addWidget(aviso)
@@ -3321,7 +3375,8 @@ Resumo:
                     continue
                 await mensagens.editar_envio(
                     client, entity, envio, self._texto_enviado(disparo, grupo, envio),
-                    GroupManager.personalizar_mensagem_grupo(novo_texto, grupo["aluno"]),
+                    GroupManager.personalizar_mensagem_grupo(
+                        novo_texto, grupo["aluno"], datetime.fromisoformat(envio["data"])),
                     previa=not disparo.get("sem_previa", False))
                 editados.add(id(envio))
                 await asyncio.sleep(0.3)

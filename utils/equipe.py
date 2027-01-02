@@ -20,6 +20,7 @@ import urllib.request
 
 from config import REPOSITORIO
 from utils import erros, preferencias
+from utils.group_manager import REGEX_SAUDACAO
 
 ARQUIVO = os.path.join(preferencias.PASTA_DATA, "equipe.json")
 ARQUIVO_GITHUB = os.path.join(preferencias.PASTA_DATA, "equipe_github.json")  # a última lista recebida
@@ -36,7 +37,7 @@ EQUIPE_INICIAL = [
     {"tag": "samuel", "usuario": "samuelbdasmdesa"},
     {"tag": "bruno", "usuario": "laginho"},
 ]
-RESERVADAS = {"nome", "aluno"}  # já trocadas pelo nome do aluno
+RESERVADAS = {"nome", "aluno", "saudacao"}  # já usadas pelo app
 
 _TAG = re.compile(r"\{([^{}\n]{1,40})\}")
 _TAG_VALIDA = re.compile(r"[^\W_][\w-]{0,29}")
@@ -67,7 +68,7 @@ def problema(pessoas):
             return (f"A tag \"{tag}\" não é válida. Use só letras, números, hífen ou underline, sem espaços."
                     if tag else f"Falta a tag de @{usuario}.")
         if _chave(tag) in RESERVADAS:
-            return f"A tag {{{tag}}} já é usada para o nome do aluno. Escolha outra."
+            return f"A tag {{{tag}}} já é usada pelo app. Escolha outra."
         if not _USUARIO_VALIDO.fullmatch(usuario):
             return (f"\"@{usuario}\" não é um @ válido do Telegram." if usuario else f"Falta o @ de {{{tag}}}.")
         if _chave(tag) in tags:
@@ -184,7 +185,8 @@ def trocar_tags(texto, pessoas):
 def tags_desconhecidas(texto):
     """Tags que sobraram depois da troca e chegariam ao grupo como estão, sem repetir"""
     conhecidas = {"{nome}", "{aluno}", "{NOME}", "{ALUNO}"}
-    return list(dict.fromkeys(m[0] for m in _TAG.finditer(texto) if m[0] not in conhecidas))
+    return list(dict.fromkeys(m[0] for m in _TAG.finditer(texto)
+                              if m[0] not in conhecidas and not REGEX_SAUDACAO.fullmatch(m[0])))
 
 
 def eh_da_equipe(pessoa, pessoas):

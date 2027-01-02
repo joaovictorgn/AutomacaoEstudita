@@ -8,6 +8,38 @@ import re
 REGEX_AE_AR = re.compile(r'\[\s*AE\s*\+\s*AR\s*\]', re.IGNORECASE)
 # Ano no nome do grupo (ex.: 2026), sem pegar pedaços de números maiores
 REGEX_ANO = re.compile(r'(?<!\d)(20\d{2})(?!\d)')
+# {saudacao}, com ou sem acentos e em qualquer combinação de maiúsculas
+REGEX_SAUDACAO = re.compile(r"\{(sauda[cç][aã]o)\}", re.IGNORECASE)
+
+
+def saudacao(quando):
+    """"bom dia" (das 5h ao meio-dia), "boa tarde" (até as 18h) ou "boa noite" """
+    if 5 <= quando.hour < 12:
+        return "bom dia"
+    return "boa tarde" if 12 <= quando.hour < 18 else "boa noite"
+
+
+def _comeca_frase(antes):
+    """Se o que vem depois de "antes" começa uma frase, sem contar espaços, formatação e emojis"""
+    linha = antes.rsplit("\n", 1)[-1]
+    while linha and not linha[-1].isalnum() and linha[-1] not in ".!?…,;:)}]-–—":
+        linha = linha[:-1]
+    return not linha or linha[-1] in ".!?…"
+
+
+def trocar_saudacao(texto, quando):
+    """Troca {saudacao} pela saudação do horário. {SAUDACAO} sai toda em maiúsculas; {Saudacao}, e qualquer uma
+    no começo de uma frase, com a primeira letra maiúscula."""
+    frase = saudacao(quando)
+
+    def trocar(m):
+        if m[1].isupper():
+            return frase.upper()
+        if m[1][0].isupper() or _comeca_frase(m.string[:m.start()]):
+            return frase.capitalize()
+        return frase
+
+    return REGEX_SAUDACAO.sub(trocar, texto)
 
 
 class GroupManager:
@@ -250,21 +282,23 @@ class GroupManager:
         }
     
     @staticmethod
-    def personalizar_mensagem_grupo(mensagem_template, nome_aluno):
+    def personalizar_mensagem_grupo(mensagem_template, nome_aluno, quando):
         """
         Personaliza mensagem substituindo variáveis
         
         Args:
             mensagem_template: template da mensagem
             nome_aluno: nome do aluno extraído do grupo
+            quando: data e hora (locais) em que a mensagem chega ao grupo
             
         Returns:
             str: mensagem personalizada
             
         Variáveis suportadas:
             {nome} ou {aluno} -> nome do aluno
+            {saudacao} -> bom dia, boa tarde ou boa noite, conforme a hora
         """
-        mensagem = mensagem_template
+        mensagem = trocar_saudacao(mensagem_template, quando)
         
         # Substituir variáveis
         mensagem = mensagem.replace("{nome}", nome_aluno)
