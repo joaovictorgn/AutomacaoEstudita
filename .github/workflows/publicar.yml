@@ -10,7 +10,13 @@ on:
 permissions: {}
 
 jobs:
+  testar:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/testes.yml
+
   montar:
+    needs: testar
     runs-on: windows-latest
     permissions:
       contents: read

@@ -26,6 +26,10 @@ Login, sessão, modelos (com uma cópia dos anexos), histórico e as palavras ac
 
 Edite o [`equipe.json`](equipe.json) na branch `main`: cada pessoa tem uma `tag` (sem chaves) e um `usuario` (sem @). Não é preciso publicar uma versão. A partir da 4.0.2, o app busca esse arquivo a cada abertura e aplica o que mudou, sem mexer no que cada um alterou na tela **Equipe** do próprio computador. Se houver uma tag ou um @ inválido ou repetido, a lista inteira é ignorada até ser corrigida, e o motivo vai para o `erros.log`. O GitHub pode levar alguns minutos para entregar a versão nova do arquivo.
 
+## Testes
+
+Na pasta do programa, execute `python -m unittest`. Os testes usam um Telegram de mentira e uma pasta temporária: não enviam nada nem mexem nos seus dados. O GitHub também os roda a cada pull request, a cada mudança na `main` e antes de publicar uma versão.
+
 ## Publicar uma versão
 
 1. Mude `VERSAO` em `config.py` (ex.: `3.4`).
@@ -37,4 +41,4 @@ git tag v3.4
 git push origin main v3.4
 ```
 
-O GitHub monta o instalador e o .zip e publica a versão. Para montar o instalador no seu computador, veja `instalador/montar.py`. Quem usa o app vê o aviso na próxima vez que abrir. A partir da 3.5, o app instalado se atualiza pelo botão "Atualizar agora": ele baixa o instalador, confere a soma SHA-256 informada pelo GitHub e instala em segundo plano.
+O GitHub roda os testes, monta o instalador e o .zip e publica a versão. Se um teste falhar, nada é publicado. Para montar o instalador no seu computador, veja `instalador/montar.py`. Quem usa o app vê o aviso na próxima vez que abrir. A partir da 3.5, o app instalado se atualiza pelo botão "Atualizar agora": ele baixa o instalador, confere a soma SHA-256 informada pelo GitHub e instala em segundo plano.

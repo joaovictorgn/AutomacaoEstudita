@@ -24,11 +24,12 @@ from PyQt6.QtGui import (QColor, QPainter, QPainterPath, QDesktopServices, QFont
 from config import (INSTALADO, WINDOW_WIDTH, WINDOW_HEIGHT, INTERVALO_MIN, INTERVALO_MAX, INTERVALO_MEDIO,
                     VERSAO, HORARIO_INICIO, HORARIO_FIM)
 from controllers.message_controller import MessageController
-from telegram import conexao, mensagens
+from telegram import conexao, mensagens, respostas
 from ui import corretor as corretor_ui
 from ui.barra import BarraNavegacao
 from ui.textos import QLabel, QMessageBox
 from ui.tarefas import PorGrupoThread, TarefaThread
+from ui.vigia import VigiaRespostas
 from utils.group_manager import GroupManager, REGEX_SAUDACAO, saudacao
 from utils.icone import icone_app, identificar_janela
 from utils import atualizacao, backup, equipe, erros, historico, preferencias
@@ -172,7 +173,10 @@ class CarregarGruposThread(QThread):
             if d not in grupos_ativos:
                 print(f"Grupo ignorado (não participa mais): {d.name}")
         print(f"Grupos que ainda participa: {len(grupos_ativos)} (ignorados: {len(grupos) - len(grupos_ativos)})")
-        grupos = grupos_ativos
+        grupos = [d for d in grupos_ativos if not GroupManager.foi_desativado(d)]
+        for d in grupos_ativos:
+            if d not in grupos:
+                print(f"Grupo ignorado (banido ou desativado pelo Telegram): {d.name}")
 
         # FILTRO FIXO: Apenas grupos com "Administrativo" (ou "Adm"), "Estratégia" ou "Pedagógico" no nome
         grupos_filtrados = []
@@ -647,6 +651,12 @@ class MainWindow(QWidget):
         self.thread_teste = None
         self.thread_atualizacao = None       # download da versão nova ("Atualizar agora")
         self._bandeja = None                 # ícone na bandeja do Windows, criado no primeiro aviso
+        self._ao_clicar_aviso = None         # o que o clique no aviso do Windows abre
+        self._timer_bandeja = QTimer(self)   # tira o ícone da bandeja depois do aviso
+        self._timer_bandeja.setSingleShot(True)
+        self._timer_bandeja.timeout.connect(self._esconder_bandeja)
+        self._esperando = {}                 # grupos esperando resposta, na última conferência
+        self._respostas_abertas = False      # o painel "Esperando resposta" está aberto
         self.thread_copia = None             # cópia automática semanal dos dados
         self._copia_falha_avisada = False
         self.thread_historico = None         # edição ou exclusão de um disparo do histórico
@@ -728,6 +738,10 @@ class MainWindow(QWidget):
         self._equipe_aberta = False      # a tela Equipe está aberta
         self._equipe_pendente = None     # lista que chegou com a tela aberta
 
+        # Conferir quem espera resposta, a partir de quando os grupos carregarem (ver ao_carregar_grupos)
+        self.vigia = VigiaRespostas(self, self.telegram_client, self.loop, self._dados_do_vigia)
+        self.vigia.conferido.connect(self.ao_conferir_respostas)
+
         # Acompanhar a conexão enquanto o app estiver aberto
         self._conexao.connect(self.ao_mudar_conexao)
         self._sessao_encerrada.connect(self.ao_perder_sessao)
@@ -763,6 +777,7 @@ class MainWindow(QWidget):
         if self._confirmar_fechar():
             print("Usuário confirmou saída")
             self.salvar_preferencias()  # garante que a seleção atual foi gravada
+            self.vigia.parar()
             if self._em_andamento(self.thread_copia):  # não deixa a cópia pela metade
                 self.thread_copia.wait(10000)
             if self._em_andamento(self.thread_atualizacao):  # download pela metade: desiste dele
@@ -775,6 +790,7 @@ class MainWindow(QWidget):
 
     def fechar_sem_confirmar(self):
         """Fecha a janela depois do logout, que já foi confirmado"""
+        self.vigia.parar()
         if self._em_andamento(self.thread_copia):  # não deixa a cópia pela metade
             self.thread_copia.wait(10000)
         self._fechar_sem_confirmar = True
@@ -1150,6 +1166,8 @@ class MainWindow(QWidget):
         self._apagar_dados_ao_sair = apagar_dados
         self._timer_copia.stop()  # depois de sair, esta janela não faz mais cópias
         self._timer_buscas.stop()
+        self.vigia.parar()
+        self._esconder_bandeja()
         self.salvar_preferencias()
         self.setEnabled(False)
         self.barra.mostrar_saindo()
@@ -2126,6 +2144,7 @@ class MainWindow(QWidget):
 
         # Aplicar filtros (mostra todos inicialmente)
         self.aplicar_filtros()
+        self.vigia.agendar(3000)
 
     def ao_erro_carregar_grupos(self, erro):
         """Callback quando há erro ao carregar"""
@@ -2951,6 +2970,8 @@ Resumo:
         self.thread_disparo.mensagem_enviada.connect(self.registrar_envio_grupo)
         self.thread_disparo.aguardando.connect(self.ao_aguardar_telegram)
         self.thread_disparo.finalizado.connect(self.finalizar_disparo)
+        # As mensagens do disparo só são reconhecidas depois de ir para o histórico: até lá, pareceriam respostas
+        self.vigia.interromper()
         self.thread_disparo.start()
 
         self.botao_iniciar.setEnabled(False)
@@ -3088,6 +3109,7 @@ Resumo:
         interrompido = bool(thread.pendentes)
 
         self._registrar_historico(grupos, interrompido)
+        self.vigia.agendar(3000)
         self._modo_reenvio = False
 
         # Quem falhou ou ficou de fora por cancelamento fica disponível para reenvio
@@ -3117,19 +3139,30 @@ Resumo:
         if self.isActiveWindow() and not self.isMinimized():
             return
         QApplication.alert(self)
+        titulo = texto.split(" ", 1)[1] if texto[:1] in "✅⚠⏹" else texto
+        acao = "agendada" if agendado else "enviada"
+        self._avisar_no_windows(titulo, f"Mensagem {acao} em {n_ok} de {n_grupos} grupo(s). "
+                                "Clique para ver o resultado.", self._trazer_para_frente)
+        self._timer_bandeja.start(20000)  # o ícone sai da bandeja depois do aviso
+
+    def _avisar_no_windows(self, titulo, texto, ao_clicar):
+        """Mostra um aviso do Windows. O ícone do app fica na bandeja até "_esconder_bandeja"."""
         if not QSystemTrayIcon.isSystemTrayAvailable():
             return
         if self._bandeja is None:
             self._bandeja = QSystemTrayIcon(icone_app(), self)
             self._bandeja.setToolTip("Automação Estudita")
-            self._bandeja.messageClicked.connect(self._trazer_para_frente)
-            self._bandeja.activated.connect(lambda *_: self._trazer_para_frente())
-        titulo = texto.split(" ", 1)[1] if texto[:1] in "✅⚠⏹" else texto
-        acao = "agendada" if agendado else "enviada"
+            self._bandeja.messageClicked.connect(lambda: self._ao_clicar_aviso())
+            self._bandeja.activated.connect(lambda *_: self._ao_clicar_aviso())
+        self._ao_clicar_aviso = ao_clicar
+        self._timer_bandeja.stop()
         self._bandeja.show()
-        self._bandeja.showMessage(titulo, f"Mensagem {acao} em {n_ok} de {n_grupos} grupo(s). "
-                                  "Clique para ver o resultado.", icone_app(), 15000)
-        QTimer.singleShot(20000, self._bandeja.hide)  # o ícone sai da bandeja depois do aviso
+        self._bandeja.showMessage(titulo, texto, icone_app(), 15000)
+
+    def _esconder_bandeja(self):
+        self._timer_bandeja.stop()
+        if self._bandeja is not None:
+            self._bandeja.hide()
 
     def _trazer_para_frente(self):
         if self.isMinimized():
@@ -3527,12 +3560,76 @@ Resumo:
             return
         if self._avisar_sem_conexao():
             return
+        self._esconder_bandeja()  # quem está esperando vai aparecer no painel
         dialogo = RespostasDialog(self, self.telegram_client, self.loop, self.todos_grupos, self.equipe,
-                                  self.prefs["respostas_dispensadas"])
+                                  self.prefs["respostas_dispensadas"], self.prefs["aviso_respostas"])
         dialogo.dispensadas_mudaram.connect(self.salvar_preferencias)
-        dialogo.exec()
+        dialogo.aviso_mudou.connect(self.salvar_preferencias)
+        self._respostas_abertas = True
+        try:
+            dialogo.exec()
+        finally:
+            self._respostas_abertas = False
+        # O que apareceu no painel já foi visto: não precisa de aviso
+        vistos = dialogo.achados()
+        self._anotar_avisadas(respostas.atrasados(vistos, self.prefs["aviso_respostas"]["horas"]), vistos)
+        self._mostrar_esperando()  # o prazo pode ter mudado
+        self.vigia.agendar(1000)
         if dialogo.grupos_resposta:
             self.preparar_lembrete(dialogo.grupos_resposta, "resposta")
+
+    def _dados_do_vigia(self):
+        """O que o vigia precisa para conferir, ou None se agora não der"""
+        if (not self.todos_grupos or not self.isEnabled() or self._respostas_abertas
+                or conexao.sem_rede(self.telegram_client)
+                or self._em_andamento(self.thread_disparo, self.thread_historico)):
+            return None
+        return self.todos_grupos, self.equipe, self.prefs["respostas_dispensadas"]
+
+    def ao_conferir_respostas(self, achados):
+        """Atualiza o contador e avisa no Windows se alguém passou do prazo"""
+        if not self.isEnabled() or self._respostas_abertas:  # saindo da conta, ou já olhando a lista
+            return
+        self._esperando = achados
+        self._mostrar_esperando()
+        self._avisar_atrasados()
+
+    def _atrasados(self):
+        aviso = self.prefs["aviso_respostas"]
+        return respostas.atrasados(self._esperando, aviso["horas"]) if aviso["ligado"] else []
+
+    def _mostrar_esperando(self):
+        self.barra.mostrar_esperando(len(self._esperando), len(self._atrasados()),
+                                     respostas.texto_prazo(self.prefs["aviso_respostas"]["horas"]))
+
+    def _avisar_atrasados(self, agora=None):
+        """Um aviso só, com todos os que passaram do prazo desde o último. De madrugada, espera o dia começar."""
+        if not HORARIO_INICIO <= (agora or datetime.now()).hour < HORARIO_FIM:
+            return
+        novos = respostas.sem_aviso(self._atrasados(), self._esperando, self.prefs["respostas_avisadas"])
+        if not novos:
+            return
+        nomes = {g["id"]: g["nome"] for g in self.todos_grupos}
+        prazo = respostas.texto_prazo(self.prefs["aviso_respostas"]["horas"])
+        titulo = (f"1 grupo espera resposta há mais de {prazo}" if len(novos) == 1 else
+                  f"{len(novos)} grupos esperam resposta há mais de {prazo}")
+        linhas = [nomes.get(gid, "Grupo") for gid in novos[:3]]
+        if len(novos) > 3:
+            linhas.append(f"e mais {len(novos) - 3}")
+        self._avisar_no_windows(titulo, "\n".join(linhas), self._abrir_respostas_pelo_aviso)
+        QApplication.alert(self)
+        self.adicionar_log(f"🔔 {titulo}")
+        self._anotar_avisadas(novos, self._esperando)
+
+    def _anotar_avisadas(self, ids, achados):
+        if ids:
+            self.prefs["respostas_avisadas"].update({str(gid): achados[gid]["ultimo_id"] for gid in ids})
+            self.salvar_preferencias()
+
+    def _abrir_respostas_pelo_aviso(self):
+        self._trazer_para_frente()
+        if self.isEnabled() and QApplication.activeModalWidget() is None:  # não abre por cima de outra janela
+            self.abrir_respostas()
 
     def abrir_equipe(self):
         """Quem trabalha na escola: as tags que marcam cada pessoa na mensagem"""
