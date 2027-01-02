@@ -8,16 +8,17 @@ from datetime import datetime
 
 from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
 from PyQt6.QtGui import QDesktopServices
-from PyQt6.QtWidgets import (QAbstractItemView, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
+from PyQt6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QHeaderView,
                              QLineEdit, QListWidget, QListWidgetItem, QProgressBar,
-                             QPushButton, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
+                             QPushButton, QSpinBox, QSplitter, QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTabWidget,
                              QTextEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
+from config import HORARIO_FIM, HORARIO_INICIO
 from ui import styles as estilo
 from telegram import conexao, mensagens, respostas
 from ui.tarefas import PorGrupoThread, TarefaThread
 from ui.textos import QLabel, QMessageBox, dica
-from utils import equipe, historico
+from utils import equipe, historico, preferencias
 from utils.erros import registrar as registrar_erro
 from utils.group_manager import GroupManager
 
@@ -953,15 +954,17 @@ class RespostasDialog(QDialog):
     quem escreveu agora"""
 
     dispensadas_mudaram = pyqtSignal()
+    aviso_mudou = pyqtSignal()
     PERIODOS = ((7, "Últimos 7 dias"), (30, "Últimos 30 dias"), (90, "Últimos 90 dias"))
 
-    def __init__(self, parent, telegram_client, loop, grupos, pessoas, dispensadas):
+    def __init__(self, parent, telegram_client, loop, grupos, pessoas, dispensadas, aviso):
         super().__init__(parent)
         self.telegram_client = telegram_client
         self.loop = loop
         self.grupos = grupos
         self.pessoas = pessoas
         self.dispensadas = dispensadas  # {id do grupo (texto): id da mensagem}; alterado aqui mesmo
+        self.aviso = aviso              # {"ligado", "horas"}: o aviso do Windows; alterado aqui mesmo
         self.grupos_resposta = []       # ids escolhidos em "Responder pelo app"
         self._achados = {}              # {grupo_id: resultado de respostas.consultar}
         self._erros = []
@@ -1002,6 +1005,29 @@ class RespostasDialog(QDialog):
         nota.setStyleSheet(f"color: {estilo.TEXTO_APAGADO}; font-size: 12px; font-style: italic;")
         layout.addWidget(nota)
 
+        self.check_aviso = QCheckBox("Avisar no Windows quando alguém esperar mais de")
+        self.check_aviso.setToolTip("O app confere a cada 15 minutos, enquanto estiver aberto, e avisa uma vez por "
+                                    f"espera, só entre {HORARIO_INICIO}h e {HORARIO_FIM}h.\n"
+                                    "Passado o prazo, o contador do botão também fica vermelho.")
+        self.check_aviso.setChecked(aviso["ligado"])
+        self.campo_horas = QSpinBox()
+        self.campo_horas.setRange(1, preferencias.HORAS_AVISO_MAX)
+        self.campo_horas.setKeyboardTracking(False)  # ao digitar "48", não passa pelo "4"
+        self.campo_horas.setValue(aviso["horas"])
+        self.campo_horas.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.campo_horas.setToolTip("De 1 a 720 horas (30 dias)")
+        self.campo_horas.setFixedWidth(110)
+        self.campo_horas.setEnabled(aviso["ligado"])
+        self.check_aviso.toggled.connect(self.campo_horas.setEnabled)
+        self.check_aviso.toggled.connect(self._mudar_aviso)
+        self.campo_horas.valueChanged.connect(self._mudar_aviso)
+        self._ajustar_sufixo()
+        linha_aviso = QHBoxLayout()
+        linha_aviso.addWidget(self.check_aviso)
+        linha_aviso.addWidget(self.campo_horas)
+        linha_aviso.addStretch(1)
+        layout.addLayout(linha_aviso)
+
         self.botao_atualizar = QPushButton("🔄 Atualizar")
         self.botao_atualizar.clicked.connect(self._listar)
         self.botao_desfazer = QPushButton("Desfazer")
@@ -1028,6 +1054,18 @@ class RespostasDialog(QDialog):
         layout.addLayout(botoes)
         self.finished.connect(lambda _: self._parar())
         self._listar()
+
+    def _ajustar_sufixo(self):
+        self.campo_horas.setSuffix(" hora" if self.campo_horas.value() == 1 else " horas")
+
+    def _mudar_aviso(self, _=None):
+        self._ajustar_sufixo()
+        self.aviso.update(ligado=self.check_aviso.isChecked(), horas=self.campo_horas.value())
+        self.aviso_mudou.emit()
+
+    def achados(self):
+        """O que está na lista agora: {id do grupo: resultado da consulta}"""
+        return dict(self._achados)
 
     # ---------- Consulta ----------
 

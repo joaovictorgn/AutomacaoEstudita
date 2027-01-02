@@ -5,6 +5,7 @@
 # Fora do .zip publicado
 .github/ export-ignore
 instalador/ export-ignore
+tests/ export-ignore
 .gitattributes export-ignore
 .gitignore export-ignore
 README.md export-ignore

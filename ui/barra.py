@@ -120,6 +120,10 @@ class BarraNavegacao(QWidget):
         self.botao_posicao.clicked.connect(lambda: self.mudar(lateral=not self.lateral))
         self._seta_dados = QLabel(self.botao_dados)
         self._seta_dados.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._contador = QLabel(self.botao_respostas)  # quantos grupos esperam resposta
+        self._contador.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self._contador.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._esperando = (0, 0, "")  # grupos esperando, quantos passaram do prazo e o prazo por extenso
         self._sub_dados = []  # botões de "Dados" abertos dentro da lateral
 
         # Alça redonda na borda da lateral. É filha da janela, porque metade dela fica fora da barra
@@ -167,6 +171,11 @@ class BarraNavegacao(QWidget):
         self._conexao = (texto, explicacao)
         self.label_conexao.setStyleSheet(
             f"color: {cor}; background-color: {fundo}; border-radius: 12px; padding: 6px 12px; font-weight: bold;")
+        self._atualizar_textos()
+
+    def mostrar_esperando(self, total, atrasados, prazo):
+        """Contador do botão "Respostas": amarelo, ou vermelho se alguém passou do prazo"""
+        self._esperando = (total, atrasados, prazo)
         self._atualizar_textos()
 
     def mostrar_atualizacao(self, versao):
@@ -337,10 +346,12 @@ class BarraNavegacao(QWidget):
             botao.setText("" if fechada else f"  {texto}" if lateral else f" {texto}")
             botao.setIcon(icone(nome_icone, estilo.TEXTO if ativo else estilo.TEXTO_2))
             botao.setIconSize(QSize(20, 20))
-            botao.setStyleSheet(_estilo_item(ativo, fechada, alto=not lateral, seta=botao is self.botao_dados))
+            botao.setStyleSheet(_estilo_item(ativo, fechada, alto=not lateral, seta=botao is self.botao_dados
+                                             or (botao is self.botao_respostas and self._esperando[0] > 0)))
             botao.setCursor(Qt.CursorShape.ArrowCursor if ativo else Qt.CursorShape.PointingHandCursor)
             botao.setToolTip(f"{texto}: {dica[:1].lower()}{dica[1:]}" if fechada and dica else dica or texto)
             botao.show()
+        self._atualizar_contador()
         self.botao_enviar.setFocusPolicy(Qt.FocusPolicy.NoFocus)  # é só a marca da tela atual
 
         aberto = lateral and not fechada and self._dados_aberto
@@ -388,6 +399,31 @@ class BarraNavegacao(QWidget):
         self.alca.setIcon(icone("direita" if fechada else "esquerda", lado=14))
         self.alca.setToolTip("Abrir a barra" if fechada else "Recolher a barra (só os ícones)")
         self.alca.setVisible(lateral)
+
+    def _atualizar_contador(self):
+        total, atrasados, prazo = self._esperando
+        self._contador.setVisible(total > 0)
+        if not total:
+            return
+        botao, fechada = self.botao_respostas, self.lateral and self.recolhida
+        resumo = "1 grupo esperando resposta" if total == 1 else f"{total} grupos esperando resposta"
+        if atrasados:
+            resumo += f", {atrasados} há mais de {prazo}"
+        botao.setToolTip(f"{resumo}.\n{botao.toolTip()}")
+        cor, fundo = ((estilo.VERMELHO_TEXTO, estilo.VERMELHO_FUNDO) if atrasados
+                      else (estilo.AMARELO_FORTE, estilo.AMARELO_SUAVE))
+        self._contador.setText(str(total) if total < 100 else "99+")
+        self._contador.setStyleSheet(f"color: {cor}; background-color: {fundo}; border: 1px solid {cor}; "
+                                     "border-radius: 9px; font-size: 11px; font-weight: bold; padding: 0px;")
+        largura = {1: 18, 2: 22}.get(len(self._contador.text()), 30)
+        self._contador.setFixedSize(largura, 18)
+        if fechada:
+            self._contador.move(LARGURA_RECOLHIDA - 2 * 10 - largura, 2)
+        elif self.lateral:
+            self._contador.move(LARGURA - 2 * 14 - largura - 10, 10)
+        else:
+            tamanho = botao.sizeHint()
+            self._contador.move(tamanho.width() - largura - 4, (tamanho.height() - 18) // 2)
 
     def _ao_clicar_dados(self):
         if self.lateral and not self.recolhida:

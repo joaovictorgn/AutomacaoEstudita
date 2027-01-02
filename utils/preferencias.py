@@ -35,7 +35,12 @@ PADRAO = {
     # Grupos dispensados do painel "Esperando resposta": {id do grupo: id da última mensagem de então}.
     # Uma mensagem nova da família põe o grupo de volta no painel
     "respostas_dispensadas": {},
+    # Aviso do Windows quando alguém espera resposta há muito tempo, e os grupos já avisados
+    # ({id do grupo: id da última mensagem de então}), para não avisar duas vezes da mesma espera
+    "aviso_respostas": {"ligado": True, "horas": 24},
+    "respostas_avisadas": {},
 }
+HORAS_AVISO_MAX = 720  # 30 dias, o período que o app confere
 
 
 def carregar():
@@ -61,9 +66,15 @@ def carregar():
             if isinstance(barra, dict):
                 for chave in prefs["barra"]:
                     prefs["barra"][chave] = barra.get(chave) is True
-            dispensadas = dados.get("respostas_dispensadas", {})
-            if isinstance(dispensadas, dict):
-                prefs["respostas_dispensadas"] = {g: i for g, i in dispensadas.items() if type(i) is int}
+            for chave in ("respostas_dispensadas", "respostas_avisadas"):
+                ids = dados.get(chave, {})
+                if isinstance(ids, dict):
+                    prefs[chave] = {g: i for g, i in ids.items() if type(i) is int}
+            aviso = dados.get("aviso_respostas", {})
+            if isinstance(aviso, dict):
+                prefs["aviso_respostas"]["ligado"] = aviso.get("ligado") is not False
+                if type(aviso.get("horas")) is int and 1 <= aviso["horas"] <= HORAS_AVISO_MAX:
+                    prefs["aviso_respostas"]["horas"] = aviso["horas"]
     except FileNotFoundError:
         pass
     except (OSError, ValueError) as e:

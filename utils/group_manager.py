@@ -258,6 +258,23 @@ class GroupManager:
         return True
 
     @staticmethod
+    def foi_desativado(dialog):
+        """
+        Verifica se o Telegram baniu ou desativou o grupo para todos ("este grupo não pode ser exibido porque
+        violou os Termos de Serviço"). Ele continua na conta, mas ninguém mais consegue usá-lo.
+
+        Uma restrição que vale só para alguns aparelhos (como o iPhone) não conta, nem a de conteúdo sensível
+        ("sensitive"), que só pede a confirmação da idade: nos dois casos o grupo continua funcionando.
+        Ver https://core.telegram.org/constructor/restrictionReason
+        """
+        entity = dialog.entity
+        if getattr(entity, 'deactivated', False):  # grupo básico desativado (ou que virou supergrupo)
+            return True
+        return bool(getattr(entity, 'restricted', False)) and any(
+            'all' in r.platform.split('-') and r.reason != 'sensitive'
+            for r in getattr(entity, 'restriction_reason', None) or [])
+
+    @staticmethod
     def processar_grupo(dialog):
         """
         Processa um diálogo do Telegram e extrai informações
