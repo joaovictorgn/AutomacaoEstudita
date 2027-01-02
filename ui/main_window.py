@@ -722,6 +722,8 @@ class MainWindow(QWidget):
         # Procurar versão nova no GitHub (assim que houver internet; ver ao_mudar_conexao)
         self._atualizacao.connect(self.ao_encontrar_atualizacao)
         self._atualizacao_verificada = False
+        self._timer_buscas = QTimer(self)
+        self._timer_buscas.timeout.connect(self._repetir_buscas)
         self._equipe_github.connect(self.ao_receber_equipe)
         self._equipe_aberta = False      # a tela Equipe está aberta
         self._equipe_pendente = None     # lista que chegou com a tela aberta
@@ -885,9 +887,26 @@ class MainWindow(QWidget):
             self.carregar_grupos_se_faltam()
             self._buscar_info_usuario()  # também descobre se a sessão foi encerrada
             if not self._atualizacao_verificada:
-                self._atualizacao_verificada = True
-                atualizacao.verificar_em_segundo_plano(self._atualizacao.emit)
-                equipe.buscar_em_segundo_plano(self._equipe_github.emit)
+                self._buscar_no_github()
+                if not self._timer_buscas.isActive():
+                    self._timer_buscas.start(self.PRIMEIRA_REPETICAO)
+
+    # A versão nova e a lista da equipe são buscadas ao conectar e, com o app aberto, de novo nestes intervalos
+    # (em ms): uma busca pode falhar ou cair logo depois da publicação, quando o GitHub ainda responde com a anterior
+    PRIMEIRA_REPETICAO = 5 * 60_000
+    DEMAIS_REPETICOES = 3 * 60 * 60_000
+
+    def _buscar_no_github(self):
+        self._atualizacao_verificada = True
+        atualizacao.verificar_em_segundo_plano(self._atualizacao.emit)
+        equipe.buscar_em_segundo_plano(self._equipe_github.emit)
+
+    def _repetir_buscas(self):
+        self._timer_buscas.setInterval(self.DEMAIS_REPETICOES)
+        if conexao.sem_rede(self.telegram_client):
+            self._atualizacao_verificada = False  # busca assim que a conexão voltar
+        else:
+            self._buscar_no_github()
 
     @staticmethod
     def _em_andamento(*threads):
@@ -1130,6 +1149,7 @@ class MainWindow(QWidget):
         """Encerra a sessão no Telegram (em segundo plano) e depois conclui a saída"""
         self._apagar_dados_ao_sair = apagar_dados
         self._timer_copia.stop()  # depois de sair, esta janela não faz mais cópias
+        self._timer_buscas.stop()
         self.salvar_preferencias()
         self.setEnabled(False)
         self.barra.mostrar_saindo()
